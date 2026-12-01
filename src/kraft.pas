@@ -48965,6 +48965,16 @@ begin
 
 end;
 
+// Whether a body keeps the contact pairs on its side live: a dynamic or kinematic body that is awake and active, as
+// the islands and the constraint graph count it. A static body never moves and keeps the awake flag it was created
+// with, so a pair of a static and a sleeping body is a sleeping pair: no island takes its contacts, and running the
+// narrow phase on it every step only came out the same again, for every body resting on the ground.
+function KraftRigidBodyIsMovableAwake(const aRigidBody:TKraftRigidBody):boolean; {$ifdef caninline}inline;{$endif}
+begin
+ result:=(aRigidBody.fRigidBodyType in [krbtDynamic,krbtKinematic]) and
+         ((aRigidBody.fFlags*[krbfAwake,krbfActive])=[krbfAwake,krbfActive]);
+end;
+
 function TKraftContactManager.TryRecycleMeshContactPairClusters(const aMeshContactPair:TKraftMeshContactPair):boolean;
 // Whole-mesh-pair contact recycling for the clustered mesh manifold mode: all triangle pairs of a mesh
 // contact pair share the same two bodies, so one relative pose check (the same conservative advancement
@@ -48984,8 +48994,8 @@ begin
  aMeshContactPair.fClustersDirty:=false;
 
  // Sleeping pairs do not rerun the narrow phase at all, keep everything untouched for the wake up.
- if ((aMeshContactPair.fRigidBodyConvex.fFlags*[krbfAwake,krbfActive])<>[krbfAwake,krbfActive]) and
-    ((aMeshContactPair.fRigidBodyMesh.fFlags*[krbfAwake,krbfActive])<>[krbfAwake,krbfActive]) then begin
+ if not (KraftRigidBodyIsMovableAwake(aMeshContactPair.fRigidBodyConvex) or
+         KraftRigidBodyIsMovableAwake(aMeshContactPair.fRigidBodyMesh)) then begin
   result:=true;
   exit;
  end;
@@ -49074,8 +49084,8 @@ var Count,Index,SortIndex,ContactIndex:TKraftInt32;
 begin
 
  // Sleeping pairs do not rerun the narrow phase and must keep their cluster manifolds for the wake up.
- if ((aMeshContactPair.fRigidBodyConvex.fFlags*[krbfAwake,krbfActive])<>[krbfAwake,krbfActive]) and
-    ((aMeshContactPair.fRigidBodyMesh.fFlags*[krbfAwake,krbfActive])<>[krbfAwake,krbfActive]) then begin
+ if not (KraftRigidBodyIsMovableAwake(aMeshContactPair.fRigidBodyConvex) or
+         KraftRigidBodyIsMovableAwake(aMeshContactPair.fRigidBodyMesh)) then begin
   exit;
  end;
 
@@ -49182,8 +49192,8 @@ var CountPairInfos,CountClusters,Index,SortIndex,ContactIndex,ClusterIndex,BestP
 begin
 
  // Sleeping pairs did not rerun the narrow phase, their manifolds must stay untouched for the wake up.
- if ((aMeshContactPair.fRigidBodyConvex.fFlags*[krbfAwake,krbfActive])<>[krbfAwake,krbfActive]) and
-    ((aMeshContactPair.fRigidBodyMesh.fFlags*[krbfAwake,krbfActive])<>[krbfAwake,krbfActive]) then begin
+ if not (KraftRigidBodyIsMovableAwake(aMeshContactPair.fRigidBodyConvex) or
+         KraftRigidBodyIsMovableAwake(aMeshContactPair.fRigidBodyMesh)) then begin
   exit;
  end;
 
@@ -49564,8 +49574,7 @@ begin
     end;
    end;
 
-   if ((RigidBodyA.fFlags*[krbfAwake,krbfActive])<>[krbfAwake,krbfActive]) and
-      ((RigidBodyB.fFlags*[krbfAwake,krbfActive])<>[krbfAwake,krbfActive]) then begin
+   if not (KraftRigidBodyIsMovableAwake(RigidBodyA) or KraftRigidBodyIsMovableAwake(RigidBodyB)) then begin
     Action:=ActionIgnore;
     break;
    end;
@@ -49791,8 +49800,7 @@ begin
    MeshContactPair.fFlags:=MeshContactPair.fFlags-[kcfFiltered];
   end;
 
-  if ((RigidBodyA.fFlags*[krbfAwake,krbfActive])<>[krbfAwake,krbfActive]) and
-     ((RigidBodyB.fFlags*[krbfAwake,krbfActive])<>[krbfAwake,krbfActive]) then begin
+  if not (KraftRigidBodyIsMovableAwake(RigidBodyA) or KraftRigidBodyIsMovableAwake(RigidBodyB)) then begin
    MeshContactPair:=MeshContactPair.fNext;
    continue;
   end;
@@ -49827,8 +49835,7 @@ begin
    MeshMeshContactPair.fFlags:=MeshMeshContactPair.fFlags-[kcfFiltered];
   end;
 
-  if ((RigidBodyA.fFlags*[krbfAwake,krbfActive])<>[krbfAwake,krbfActive]) and
-     ((RigidBodyB.fFlags*[krbfAwake,krbfActive])<>[krbfAwake,krbfActive]) then begin
+  if not (KraftRigidBodyIsMovableAwake(RigidBodyA) or KraftRigidBodyIsMovableAwake(RigidBodyB)) then begin
    MeshMeshContactPair:=MeshMeshContactPair.fNext;
    continue;
   end;
@@ -72798,8 +72805,8 @@ begin
    while assigned(ContactPairEdge) do begin
     ContactPair:=ContactPairEdge^.ContactPair;
     if (not (kcfInIsland in ContactPair^.Flags)) and
-       (((RigidBody.fFlags*[krbfAwake,krbfActive])=[krbfAwake,krbfActive]) or
-        ((ContactPairEdge^.OtherRigidBody.fFlags*[krbfAwake,krbfActive])=[krbfAwake,krbfActive])) and
+       (KraftRigidBodyIsMovableAwake(RigidBody) or
+        KraftRigidBodyIsMovableAwake(ContactPairEdge^.OtherRigidBody)) and
        (not (((ksfSensor in ContactPair^.Shapes[0].fFlags) or
               (ksfSensor in ContactPair^.Shapes[1].fFlags)) or
              ((krbfSensor in RigidBody.fFlags) or
@@ -72945,8 +72952,8 @@ begin
 
     if not ((assigned(RigidBodies[0]) and assigned(RigidBodies[1])) and
             (((RigidBodies[0].fRigidBodyType=krbtDynamic) or (RigidBodies[1].fRigidBodyType=krbtDynamic)) and
-             (((RigidBodies[0].fFlags*[krbfAwake,krbfActive])=[krbfAwake,krbfActive]) or
-              ((RigidBodies[1].fFlags*[krbfAwake,krbfActive])=[krbfAwake,krbfActive])) and
+             (KraftRigidBodyIsMovableAwake(RigidBodies[0]) or
+              KraftRigidBodyIsMovableAwake(RigidBodies[1])) and
              ((krbfContinuous in RigidBodies[0].fFlags) and (krbfContinuous in RigidBodies[1].fFlags)))) then begin
      ContactPair:=ContactPair^.Next;
      continue;
