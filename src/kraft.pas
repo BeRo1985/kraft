@@ -49740,7 +49740,14 @@ begin
  end else if fPhysics.fInternalEdgeHandlingMode=kiehmFeatureOwnership then begin
   MeshContactPair:=fMeshContactPairFirst;
   while assigned(MeshContactPair) do begin
-   ProcessMeshContactPairFeatureOwnership(MeshContactPair);
+   // A sleeping mesh contact pair is skipped, as its triangle pairs were skipped by the narrow phase above as well:
+   // their manifolds are still those of the last step, in which the pair was awake and arbitrated, and arbitrating
+   // the same manifolds again drops nothing more (the face contacts claim the same features, and every edge or
+   // vertex contact kept back then finds its feature free again), so it would only come out the same again.
+   if KraftRigidBodyIsMovableAwake(MeshContactPair.fRigidBodyConvex) or
+      KraftRigidBodyIsMovableAwake(MeshContactPair.fRigidBodyMesh) then begin
+    ProcessMeshContactPairFeatureOwnership(MeshContactPair);
+   end;
    MeshContactPair:=MeshContactPair.fNext;
   end;
  end;
