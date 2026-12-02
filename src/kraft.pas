@@ -69978,9 +69978,14 @@ destructor TKraftJobManager.Destroy;
 var Index:TKraftInt32;
 begin
  fThreadsTerminated:=true;
+ // All threads are woken up first and only then waited for, so that they wind down in parallel. Waking and
+ // waiting one by one costs a full poll interval per thread with TThread.WaitFor on the main thread under FPC
+ // (CheckSynchronize(100) until the thread has finished), so 3.2 seconds per destruction with 32 threads.
  for Index:=0 to fCountThreads-1 do begin
   fThreads[Index].Terminate;
   fThreads[Index].fEvent.SetEvent;
+ end;
+ for Index:=0 to fCountThreads-1 do begin
   fThreads[Index].WaitFor;
   FreeAndNil(fThreads[Index]);
  end;
