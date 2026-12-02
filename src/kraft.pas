@@ -506,7 +506,8 @@ type TKraftForceMode=(kfmForce,        // The unit of the force parameter is app
                         kcfTimeOfImpact,  // For internal marking during time of impact stuff
                         kcfRecycleCacheValid, // Set when the contact recycling cache of the contact pair holds valid data
                         kcfMeshClusterRepresentative, // Set when the pair carries the cluster manifold of its mesh surface patch in the clustered mesh manifold mode
-                        kcfGraphDirty); // Set when the colliding state changed in the narrow phase run (the Box3D contactStateBitSet equivalent), so only these pairs need the constraint graph synchronization
+                        kcfGraphDirty, // Set when the colliding state changed in the narrow phase run (the Box3D contactStateBitSet equivalent), so only these pairs need the constraint graph synchronization
+                        kcfParked);    // Set while the pair sits in the parked contact pair list of the contact manager (see TKraft.ParkSleepingContactPairs)
      PKraftContactFlag=^TKraftContactFlag;
 
      TKraftContactFlags=set of TKraftContactFlag;
@@ -3424,6 +3425,9 @@ type TKraftForceMode=(kfmForce,        // The unit of the force parameter is app
        fContactPairFirst:PKraftContactPair;
        fContactPairLast:PKraftContactPair;
 
+       fParkedContactPairFirst:PKraftContactPair;
+       fParkedContactPairLast:PKraftContactPair;
+
        fFreeContactPairs:PKraftContactPair;
 
        fCountContactPairs:TKraftInt32;
@@ -3505,6 +3509,14 @@ type TKraftForceMode=(kfmForce,        // The unit of the force parameter is app
 
        procedure RemoveContactsFromRigidBody(ARigidBody:TKraftRigidBody);
 
+       procedure ParkContactPair(const aContactPair:PKraftContactPair);
+
+       procedure UnparkContactPair(const aContactPair:PKraftContactPair);
+
+       procedure UnparkContactPairsOfAwakeRigidBodies;
+
+       procedure UnparkAllContactPairs;
+
        procedure DoBroadPhase;
 
        procedure DoMidPhase;
@@ -3541,6 +3553,10 @@ type TKraftForceMode=(kfmForce,        // The unit of the force parameter is app
 
        property ContactPairFirst:PKraftContactPair read fContactPairFirst write fContactPairFirst;
        property ContactPairLast:PKraftContactPair read fContactPairLast write fContactPairLast;
+
+       // The parked sleeping contact pairs, which are not in the list above (see TKraft.ParkSleepingContactPairs)
+       property ParkedContactPairFirst:PKraftContactPair read fParkedContactPairFirst;
+       property ParkedContactPairLast:PKraftContactPair read fParkedContactPairLast;
 
        property FreeContactPairs:PKraftContactPair read fFreeContactPairs write fFreeContactPairs;
 
@@ -3820,6 +3836,8 @@ type TKraftForceMode=(kfmForce,        // The unit of the force parameter is app
 
        fContactPairEdgeFirst:PKraftContactPairEdge;
        fContactPairEdgeLast:PKraftContactPairEdge;
+
+       fMayHaveParkedContactPairs:boolean; // Set when a contact pair of this body got parked, cleared when its pairs got unparked again
 
        fOnDamping:TKraftRigidBodyOnDamping;
 
@@ -6101,6 +6119,8 @@ type TKraftForceMode=(kfmForce,        // The unit of the force parameter is app
 
        fRegularPartialRebuildAABBTrees:boolean;
 
+       fParkSleepingContactPairs:boolean;
+
        fHighResolutionTimer:TKraftHighResolutionTimer;
 
        fBroadPhaseTime:TKraftInt64;
@@ -6462,6 +6482,8 @@ type TKraftForceMode=(kfmForce,        // The unit of the force parameter is app
 
        procedure SetFrequency(const aFrequency:TKraftScalar);
 
+       procedure SetParkSleepingContactPairs(const aParkSleepingContactPairs:boolean);
+
        procedure StoreWorldTransforms;
 
        procedure InterpolateWorldTransforms(const aAlpha:TKraftScalar);
@@ -6645,6 +6667,14 @@ type TKraftForceMode=(kfmForce,        // The unit of the force parameter is app
        property SingleThreaded:boolean read fSingleThreaded write fSingleThreaded;
 
        property RegularPartialRebuildAABBTrees:boolean read fRegularPartialRebuildAABBTrees write fRegularPartialRebuildAABBTrees;
+
+       // Moves the contact pairs, whose both bodies are not movable and awake, out of the contact pair list into a
+       // separate parked list, so that the per step walks over all contact pairs (narrow phase, island build,
+       // continuous collision detection) no longer visit them. They come back, when one of their bodies is movable
+       // and awake again. Off by default, since the returning pairs are appended at the end of the contact pair list,
+       // which changes the processing and solving order compared to the plain list, and with it the results in the
+       // last bits.
+       property ParkSleepingContactPairs:boolean read fParkSleepingContactPairs write SetParkSleepingContactPairs;
 
        property WorldFrequency:TKraftScalar read fWorldFrequency write SetFrequency;
 
@@ -17663,6 +17693,9 @@ begin
  // Membership ground truth and back references
  CountInGraphContactPairs:=0;
  ContactPair:=fPhysics.fContactManager.fContactPairFirst;
+ if not assigned(ContactPair) then begin
+  ContactPair:=fPhysics.fContactManager.fParkedContactPairFirst;
+ end;
  while assigned(ContactPair) do begin
   if ContactPairShouldBeInGraph(ContactPair) then begin
    if ContactPair^.GraphColorIndex<0 then begin
@@ -17690,7 +17723,12 @@ begin
     exit;
    end;
   end;
-  ContactPair:=ContactPair^.Next;
+  // The parked contact pairs follow after the end of the contact pair list
+  if (not assigned(ContactPair^.Next)) and not (kcfParked in ContactPair^.Flags) then begin
+   ContactPair:=fPhysics.fContactManager.fParkedContactPairFirst;
+  end else begin
+   ContactPair:=ContactPair^.Next;
+  end;
  end;
 
  CountInGraphConstraints:=0;
@@ -48027,6 +48065,9 @@ begin
  fContactPairFirst:=nil;
  fContactPairLast:=nil;
 
+ fParkedContactPairFirst:=nil;
+ fParkedContactPairLast:=nil;
+
  fFreeContactPairs:=nil;
 
  fCountContactPairs:=0;
@@ -48095,6 +48136,10 @@ begin
 
  while assigned(fContactPairFirst) do begin
   RemoveContact(fContactPairFirst);
+ end;
+
+ while assigned(fParkedContactPairFirst) do begin
+  RemoveContact(fParkedContactPairFirst);
  end;
 
  while assigned(fFreeContactPairs) do begin
@@ -48600,16 +48645,36 @@ begin
  RigidBodyA.SetToAwake;
  RigidBodyB.SetToAwake;
 
- if assigned(aContactPair^.Previous) then begin
-  aContactPair^.Previous^.Next:=aContactPair^.Next;
- end else if fContactPairFirst=aContactPair then begin
-  fContactPairFirst:=aContactPair^.Next;
- end;
+ if kcfParked in aContactPair^.Flags then begin
 
- if assigned(aContactPair^.Next) then begin
-  aContactPair^.Next^.Previous:=aContactPair^.Previous;
- end else if fContactPairLast=aContactPair then begin
-  fContactPairLast:=aContactPair^.Previous;
+  aContactPair^.Flags:=aContactPair^.Flags-[kcfParked];
+
+  if assigned(aContactPair^.Previous) then begin
+   aContactPair^.Previous^.Next:=aContactPair^.Next;
+  end else if fParkedContactPairFirst=aContactPair then begin
+   fParkedContactPairFirst:=aContactPair^.Next;
+  end;
+
+  if assigned(aContactPair^.Next) then begin
+   aContactPair^.Next^.Previous:=aContactPair^.Previous;
+  end else if fParkedContactPairLast=aContactPair then begin
+   fParkedContactPairLast:=aContactPair^.Previous;
+  end;
+
+ end else begin
+
+  if assigned(aContactPair^.Previous) then begin
+   aContactPair^.Previous^.Next:=aContactPair^.Next;
+  end else if fContactPairFirst=aContactPair then begin
+   fContactPairFirst:=aContactPair^.Next;
+  end;
+
+  if assigned(aContactPair^.Next) then begin
+   aContactPair^.Next^.Previous:=aContactPair^.Previous;
+  end else if fContactPairLast=aContactPair then begin
+   fContactPairLast:=aContactPair^.Previous;
+  end;
+
  end;
 
 {$ifdef KraftConstraintGraphColoring}
@@ -49457,6 +49522,109 @@ begin
 
 end;
 
+procedure TKraftContactManager.ParkContactPair(const aContactPair:PKraftContactPair);
+// Moves a sleeping contact pair from the contact pair list into the parked list. The per step state, which the
+// walks over the contact pair list reset at the begin of each step, is reset here once, as these walks no longer
+// see the pair until it comes back.
+begin
+
+ if not (kcfParked in aContactPair^.Flags) then begin
+
+  if assigned(aContactPair^.Previous) then begin
+   aContactPair^.Previous^.Next:=aContactPair^.Next;
+  end else if fContactPairFirst=aContactPair then begin
+   fContactPairFirst:=aContactPair^.Next;
+  end;
+  if assigned(aContactPair^.Next) then begin
+   aContactPair^.Next^.Previous:=aContactPair^.Previous;
+  end else if fContactPairLast=aContactPair then begin
+   fContactPairLast:=aContactPair^.Previous;
+  end;
+
+  if assigned(fParkedContactPairLast) then begin
+   aContactPair^.Previous:=fParkedContactPairLast;
+   fParkedContactPairLast^.Next:=aContactPair;
+  end else begin
+   aContactPair^.Previous:=nil;
+   fParkedContactPairFirst:=aContactPair;
+  end;
+  aContactPair^.Next:=nil;
+  fParkedContactPairLast:=aContactPair;
+
+  aContactPair^.Flags:=(aContactPair^.Flags-[kcfInIsland,kcfTimeOfImpact])+[kcfParked];
+  aContactPair^.Island:=nil;
+  aContactPair^.TimeOfImpactCount:=0;
+  aContactPair^.TimeOfImpact:=1.0;
+
+  aContactPair^.RigidBodies[0].fMayHaveParkedContactPairs:=true;
+  aContactPair^.RigidBodies[1].fMayHaveParkedContactPairs:=true;
+
+ end;
+
+end;
+
+procedure TKraftContactManager.UnparkContactPair(const aContactPair:PKraftContactPair);
+// Moves a parked contact pair back to the end of the contact pair list
+begin
+
+ if kcfParked in aContactPair^.Flags then begin
+
+  if assigned(aContactPair^.Previous) then begin
+   aContactPair^.Previous^.Next:=aContactPair^.Next;
+  end else if fParkedContactPairFirst=aContactPair then begin
+   fParkedContactPairFirst:=aContactPair^.Next;
+  end;
+  if assigned(aContactPair^.Next) then begin
+   aContactPair^.Next^.Previous:=aContactPair^.Previous;
+  end else if fParkedContactPairLast=aContactPair then begin
+   fParkedContactPairLast:=aContactPair^.Previous;
+  end;
+
+  if assigned(fContactPairLast) then begin
+   aContactPair^.Previous:=fContactPairLast;
+   fContactPairLast^.Next:=aContactPair;
+  end else begin
+   aContactPair^.Previous:=nil;
+   fContactPairFirst:=aContactPair;
+  end;
+  aContactPair^.Next:=nil;
+  fContactPairLast:=aContactPair;
+
+  aContactPair^.Flags:=aContactPair^.Flags-[kcfParked];
+
+ end;
+
+end;
+
+procedure TKraftContactManager.UnparkContactPairsOfAwakeRigidBodies;
+// Brings the parked contact pairs of every body back, which is movable and awake again, no matter how it got there
+// (woken up, made dynamic or kinematic, activated). Only bodies with parked pairs walk their contact pair edges.
+var Index:TKraftInt32;
+    RigidBody:TKraftRigidBody;
+    ContactPairEdge:PKraftContactPairEdge;
+begin
+ for Index:=0 to fPhysics.fCountNonStaticRigidBodies-1 do begin
+  RigidBody:=fPhysics.fNonStaticRigidBodies[Index];
+  if RigidBody.fMayHaveParkedContactPairs and KraftRigidBodyIsMovableAwake(RigidBody) then begin
+   RigidBody.fMayHaveParkedContactPairs:=false;
+   ContactPairEdge:=RigidBody.fContactPairEdgeFirst;
+   while assigned(ContactPairEdge) do begin
+    if kcfParked in ContactPairEdge^.ContactPair^.Flags then begin
+     UnparkContactPair(ContactPairEdge^.ContactPair);
+    end;
+    ContactPairEdge:=ContactPairEdge^.Next;
+   end;
+  end;
+ end;
+end;
+
+procedure TKraftContactManager.UnparkAllContactPairs;
+begin
+ while assigned(fParkedContactPairFirst) do begin
+  UnparkContactPair(fParkedContactPairFirst);
+ end;
+end;
+
 procedure TKraftContactManager.DoNarrowPhase;
 const ActionAccept=0;
       ActionRemove=1;
@@ -49552,6 +49720,10 @@ begin
  end;
 
  fCountActiveContactPairs:=0;
+
+ if fPhysics.fParkSleepingContactPairs then begin
+  UnparkContactPairsOfAwakeRigidBodies;
+ end;
 
  ContactPair:=fContactPairFirst;
 
@@ -49666,7 +49838,13 @@ begin
 
    else {ActionIgnore:}begin
 
-    ContactPair:=ContactPair^.Next;
+    if fPhysics.fParkSleepingContactPairs then begin
+     NextContactPair:=ContactPair^.Next;
+     ParkContactPair(ContactPair);
+     ContactPair:=NextContactPair;
+    end else begin
+     ContactPair:=ContactPair^.Next;
+    end;
 
    end;
 
@@ -51830,6 +52008,10 @@ begin
   ContactPair:=ContactPairEdge^.ContactPair;
   if assigned(ContactPair) then begin
    ContactPair^.Flags:=ContactPair^.Flags+[kcfFiltered];
+   if kcfParked in ContactPair^.Flags then begin
+    // The filtering runs before the sleep test in the narrow phase, so a parked pair must be back in the list for it
+    fPhysics.fContactManager.UnparkContactPair(ContactPair);
+   end;
    if assigned(ContactPair^.MeshContactPair) then begin
     ContactPair^.MeshContactPair.fFlags:=ContactPair^.MeshContactPair.fFlags+[kcfFiltered];
    end;
@@ -52546,6 +52728,10 @@ begin
       if ContactPairEdge^.OtherRigidBody=ConstraintEdge^.OtherRigidBody then begin
        // Flag the contact for filtering at the next time step (where either rigid body is awake).
        ContactPair^.Flags:=ContactPair^.Flags+[kcfFiltered];
+       if kcfParked in ContactPair^.Flags then begin
+        // The filtering runs before the sleep test in the narrow phase, so a parked pair must be back in the list for it
+        fPhysics.fContactManager.UnparkContactPair(ContactPair);
+       end;
        if assigned(ContactPair^.MeshContactPair) then begin
         ContactPair^.MeshContactPair.fFlags:=ContactPair^.MeshContactPair.fFlags+[kcfFiltered];
        end;
@@ -52666,6 +52852,10 @@ begin
       if ContactPairEdge^.OtherRigidBody=ConstraintEdge^.OtherRigidBody then begin
        // Flag the contact for filtering at the next time step (where either rigid body is awake).
        ContactPair^.Flags:=ContactPair^.Flags+[kcfFiltered];
+       if kcfParked in ContactPair^.Flags then begin
+        // The filtering runs before the sleep test in the narrow phase, so a parked pair must be back in the list for it
+        fPhysics.fContactManager.UnparkContactPair(ContactPair);
+       end;
        if assigned(ContactPair^.MeshContactPair) then begin
         ContactPair^.MeshContactPair.fFlags:=ContactPair^.MeshContactPair.fFlags+[kcfFiltered];
        end;
@@ -69934,6 +70124,8 @@ begin
 
  fRegularPartialRebuildAABBTrees:=true;
 
+ fParkSleepingContactPairs:=false;
+
  fHighResolutionTimer:=TKraftHighResolutionTimer.Create;
 
  fIsSolving:=false;
@@ -70402,6 +70594,16 @@ begin
  fWorldDeltaTime:=1.0/fWorldFrequency;
  fPredictionDeltaTime:=fWorldDeltaTime;
  fWorldInverseDeltaTime:=fWorldFrequency;
+end;
+
+procedure TKraft.SetParkSleepingContactPairs(const aParkSleepingContactPairs:boolean);
+begin
+ if fParkSleepingContactPairs<>aParkSleepingContactPairs then begin
+  fParkSleepingContactPairs:=aParkSleepingContactPairs;
+  if (not fParkSleepingContactPairs) and assigned(fContactManager) then begin
+   fContactManager.UnparkAllContactPairs;
+  end;
+ end;
 end;
 
 procedure TKraft.Integrate(var aPosition:TKraftVector3;var aOrientation:TKraftQuaternion;const aLinearVelocity,aAngularVelocity:TKraftVector3;const aDeltaTime:TKraftScalar);
@@ -73531,6 +73733,12 @@ begin
  StartTime:=fHighResolutionTimer.GetTime;
  Solve(TimeStep);
  inc(fSolverTime,fHighResolutionTimer.GetTime-StartTime);
+
+ // Bodies woken up by the island build of this step take their parked contact pairs into the continuous collision
+ // detection below, which walks the contact pair list, like the plain list would have offered them there
+ if fParkSleepingContactPairs then begin
+  fContactManager.UnparkContactPairsOfAwakeRigidBodies;
+ end;
 
  case fContinuousMode of
   kcmMotionClamping:begin
