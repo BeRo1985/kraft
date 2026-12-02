@@ -63,21 +63,29 @@ begin
 end;
 
 procedure CountMeshContacts(const aPhysics:TKraft;out aTouchingPairs,aTotalContacts,aRepresentativePairs:longint);
-var ContactPair:PKraftContactPair;
+var ListIndex:longint;
+    ContactPair:PKraftContactPair;
 begin
  aTouchingPairs:=0;
  aTotalContacts:=0;
  aRepresentativePairs:=0;
- ContactPair:=aPhysics.ContactManager.ContactPairFirst;
- while assigned(ContactPair) do begin
-  if assigned(ContactPair^.MeshContactPair) and (ContactPair^.Manifold.CountContacts>0) then begin
-   inc(aTouchingPairs);
-   inc(aTotalContacts,ContactPair^.Manifold.CountContacts);
-   if kcfMeshClusterRepresentative in ContactPair^.Flags then begin
-    inc(aRepresentativePairs);
-   end;
+ // The contact pair list first, then the parked sleeping pairs (TKraft.ParkSleepingContactPairs)
+ for ListIndex:=0 to 1 do begin
+  if ListIndex=0 then begin
+   ContactPair:=aPhysics.ContactManager.ContactPairFirst;
+  end else begin
+   ContactPair:=aPhysics.ContactManager.ParkedContactPairFirst;
   end;
-  ContactPair:=ContactPair^.Next;
+  while assigned(ContactPair) do begin
+   if assigned(ContactPair^.MeshContactPair) and (ContactPair^.Manifold.CountContacts>0) then begin
+    inc(aTouchingPairs);
+    inc(aTotalContacts,ContactPair^.Manifold.CountContacts);
+    if kcfMeshClusterRepresentative in ContactPair^.Flags then begin
+     inc(aRepresentativePairs);
+    end;
+   end;
+   ContactPair:=ContactPair^.Next;
+  end;
  end;
 end;
 
