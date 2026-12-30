@@ -1,7 +1,7 @@
 (******************************************************************************
  *                            KRAFT PHYSICS ENGINE                            *
  ******************************************************************************
- *                        Version 2026-11-17-04-59-0000                       *
+ *                        Version 2026-12-30-15-41-0000                       *
  ******************************************************************************
  *                                zlib license                                *
  *============================================================================*
@@ -1471,6 +1471,11 @@ type TKraftForceMode=(kfmForce,        // The unit of the force parameter is app
        property Color:TKraftColor read fColor write fColor;
      end;
 
+     // Asked by a mesh shape for each triangle which a cast hits nearer than the hits so far, with the index of its mesh in
+     // the shape and its index in that mesh as AddTriangle returned it: false skips the triangle, so that the cast goes on
+     // to what lies behind it in the same shape (a filter on the hit of the whole shape could only drop the shape)
+     TKraftOnMeshCastFilterHook=function(const aShape:TKraftShape;const aMeshIndex,aTriangleIndex:TKraftInt32):boolean of object;
+
      TKraftRayCastData=record
       Origin:TKraftPosition;      // world position
       Direction:TKraftVector3;
@@ -1480,6 +1485,11 @@ type TKraftForceMode=(kfmForce,        // The unit of the force parameter is app
       Normal:TKraftVector3;
       SurfaceNormal:TKraftVector3;
       CastProfilerData:PKraftCastProfilerData;
+      // On a hit with a TKraftShapeMesh the index of the hit mesh in its Meshes array and the index of the
+      // hit triangle in that mesh, as AddTriangle returned it (see TKraftMeshTriangle.SourceIndex). Other
+      // shapes leave both untouched, so the caller sets them to -1 beforehand, as TKraft.RayCast does.
+      MeshIndex:TKraftInt32;
+      TriangleIndex:TKraftInt32;
      end;
      PKraftRayCastData=^TKraftRayCastData;
 
@@ -1502,6 +1512,9 @@ type TKraftForceMode=(kfmForce,        // The unit of the force parameter is app
       Normal:TKraftVector3;
       SurfaceNormal:TKraftVector3;
       CastProfilerData:PKraftCastProfilerData;
+      // As in TKraftRayCastData
+      MeshIndex:TKraftInt32;
+      TriangleIndex:TKraftInt32;
      end;
      PKraftSphereCastData=^TKraftSphereCastData;
 
@@ -2109,7 +2122,12 @@ type TKraftForceMode=(kfmForce,        // The unit of the force parameter is app
      TKraftMeshTriangleEdgeNormals=array[0..2] of TKraftVector3;
 
      TKraftMeshTriangle=packed record
-      Next:TKraftInt32;
+//    Next:TKraftInt32;
+      // The index which AddTriangle returned for this triangle, as the triangles are reordered when the
+      // BVH is built, inherited by the pieces of a split too large triangle, and the position in the input
+      // with Load. It takes the place of the formerly unused Next field, so that the layout and the stream
+      // format stay the same; meshes from older streams carry -1 there.
+      SourceIndex:TKraftInt32;
       Vertices:TKraftMeshTriangleVertices;
       Normals:TKraftMeshTriangleVertices;
       Center:TKraftVector3;
@@ -2253,6 +2271,12 @@ type TKraftForceMode=(kfmForce,        // The unit of the force parameter is app
 
        fParallel:Boolean;
 
+       // The edges without a neighbour triangle in this mesh, packed as (triangle index shl 2) or edge index, as
+       // IdentifyEdges found them, for LinkBoundaryEdges. Invalid after Clear and loading, until collected again.
+       fBoundaryEdges:TKraftInt32DynamicArray;
+       fCountBoundaryEdges:TKraftInt32;
+       fBoundaryEdgesValid:boolean;
+
        function EvaluateSAH(const aParentTreeNode:PKraftMeshTreeNode;const aAxis:TKraftInt32;const aSplitPosition:TKraftScalar):TKraftScalar;
        function FindBestSplitPlaneMeanVariance(const aParentTreeNode:PKraftMeshTreeNode;out aAxis:TKraftInt32;out aSplitPosition:TKraftScalar):Boolean;
        function FindBestSplitPlaneSAHBruteforce(const aParentTreeNode:PKraftMeshTreeNode;out aAxis:TKraftInt32;out aSplitPosition:TKraftScalar):TKraftScalar;
@@ -2272,6 +2296,10 @@ type TKraftForceMode=(kfmForce,        // The unit of the force parameter is app
        procedure SplitTooLargeTriangles;
 
        procedure IdentifyEdges;
+
+       procedure CollectBoundaryEdges;
+
+       procedure ClassifyEdgeAgainstNeighbor(const aTriangle:PKraftMeshTriangle;const aEdgeIndex:TKraftInt32;const aNeighborNormal,aNeighborApex:TKraftVector3);
 
        // The actual build, wrapped by Finish, which makes sure that the FPU is in the state which this
        // expects even when the mesh is standalone and thus has no physics instance which did that already
@@ -2315,6 +2343,17 @@ type TKraftForceMode=(kfmForce,        // The unit of the force parameter is app
        procedure Transform(const WithMatrix:TKraftMatrix4x4); overload;
 
        procedure Finish(const aBVHBuildMode:TKraftMeshBVHBuildMode=TKraftMeshBVHBuildMode.kmbbmDefault);
+
+       // The internal edge handling of the narrow phase knows the neighbour of a triangle edge only within one
+       // mesh. Where two meshes together form one surface (in two shapes or as two meshes of one shape), the
+       // edges along their seam would be free edges, which a body sliding over the seam can snag on.
+       // LinkBoundaryEdges classifies the edges of this mesh without a neighbour in it against those of aOtherMesh
+       // with the same end points (exact positions), on both sides, as IdentifyEdges does within one mesh, and
+       // returns how many it linked. ResetBoundaryEdges makes these edges free again, as they are after Finish,
+       // before they are linked anew to a changed other mesh. Both change the data the narrow phase reads, so
+       // only between two steps and outside of any query.
+       procedure ResetBoundaryEdges;
+       function LinkBoundaryEdges(const aOtherMesh:TKraftMesh):TKraftInt32;
 
        procedure Decimate(const aTargetCount:TKraftInt32;const aAgressiveness:TKraftDouble=7.0);
 
@@ -2957,8 +2996,13 @@ type TKraftForceMode=(kfmForce,        // The unit of the force parameter is app
        function GetLocalFeatureSupportIndex(const Direction:TKraftVector3):TKraftInt32; override;
        function GetCenter(const Transform:TKraftMatrix4x4):TKraftVector3; override;
        function TestPoint(const p:TKraftPosition):boolean; override;
-       function RayCast(var RayCastData:TKraftRayCastData):boolean; override;
-       function SphereCast(var SphereCastData:TKraftSphereCastData):boolean; override;
+//     function RayCast(var RayCastData:TKraftRayCastData):boolean; override;
+       function RayCast(var RayCastData:TKraftRayCastData):boolean; overload; override;
+//     function SphereCast(var SphereCastData:TKraftSphereCastData):boolean; override;
+       function SphereCast(var SphereCastData:TKraftSphereCastData):boolean; overload; override;
+       // As the ones above, with aOnMeshCastFilterHook asked for each nearer triangle hit (nil asks nothing)
+       function RayCast(var RayCastData:TKraftRayCastData;const aOnMeshCastFilterHook:TKraftOnMeshCastFilterHook):boolean; overload;
+       function SphereCast(var SphereCastData:TKraftSphereCastData;const aOnMeshCastFilterHook:TKraftOnMeshCastFilterHook):boolean; overload;
 {$ifdef DebugDraw}
        procedure Draw(const CameraMatrix:TKraftMatrix4x4); override;
 {$endif}
@@ -6502,6 +6546,15 @@ type TKraftForceMode=(kfmForce,        // The unit of the force parameter is app
 
        function RayCast(const aSource,aTarget:TKraftPosition;out aShape:TKraftShape;out aTime:TKraftScalar;out aPoint:TKraftPosition;out aNormal,aSurfaceNormal:TKraftVector3;const aCollisionGroups:TKraftRigidBodyCollisionGroups=[low(TKraftRigidBodyCollisionGroup)..high(TKraftRigidBodyCollisionGroup)];const aOnRayCastFilterHook:TKraftOnRayCastFilterHook=nil;const aCastProfilerData:PKraftCastProfilerData=nil):boolean; overload;
 
+       // As above, and with a TKraftShapeMesh hit also the index of the hit mesh in the Meshes array of the
+       // shape and the index of the hit triangle in that mesh as AddTriangle returned it, both -1 otherwise.
+       // aOnMeshCastFilterHook, where given, is asked for each triangle of a mesh shape the cast would take as
+       // its nearest hit so far, so that it can skip triangles by their mesh or index (for example the meshes
+       // of one kind) and the cast finds what lies behind them
+       function RayCast(const aOrigin:TKraftPosition;const aDirection:TKraftVector3;const aMaxTime:TKraftScalar;out aShape:TKraftShape;out aTime:TKraftScalar;out aPoint:TKraftPosition;out aNormal,aSurfaceNormal:TKraftVector3;out aMeshIndex,aTriangleIndex:TKraftInt32;const aCollisionGroups:TKraftRigidBodyCollisionGroups=[low(TKraftRigidBodyCollisionGroup)..high(TKraftRigidBodyCollisionGroup)];const aOnRayCastFilterHook:TKraftOnRayCastFilterHook=nil;const aCastProfilerData:PKraftCastProfilerData=nil;const aOnMeshCastFilterHook:TKraftOnMeshCastFilterHook=nil):boolean; overload;
+
+       function RayCast(const aSource,aTarget:TKraftPosition;out aShape:TKraftShape;out aTime:TKraftScalar;out aPoint:TKraftPosition;out aNormal,aSurfaceNormal:TKraftVector3;out aMeshIndex,aTriangleIndex:TKraftInt32;const aCollisionGroups:TKraftRigidBodyCollisionGroups=[low(TKraftRigidBodyCollisionGroup)..high(TKraftRigidBodyCollisionGroup)];const aOnRayCastFilterHook:TKraftOnRayCastFilterHook=nil;const aCastProfilerData:PKraftCastProfilerData=nil;const aOnMeshCastFilterHook:TKraftOnMeshCastFilterHook=nil):boolean; overload;
+
        function SphereCast(const aOrigin:TKraftPosition;const aRadius:TKraftScalar;const aDirection:TKraftVector3;const aMaxTime:TKraftScalar;out aShape:TKraftShape;out aTime:TKraftScalar;out aPoint:TKraftPosition;out aNormal:TKraftVector3;const aCollisionGroups:TKraftRigidBodyCollisionGroups=[low(TKraftRigidBodyCollisionGroup)..high(TKraftRigidBodyCollisionGroup)];const aOnSphereCastFilterHook:TKraftOnSphereCastFilterHook=nil;const aCastProfilerData:PKraftCastProfilerData=nil):boolean; overload;
 
        function SphereCast(const aOrigin:TKraftPosition;const aRadius:TKraftScalar;const aDirection:TKraftVector3;const aMaxTime:TKraftScalar;out aShape:TKraftShape;out aTime:TKraftScalar;out aPoint:TKraftPosition;out aNormal,aSurfaceNormal:TKraftVector3;const aCollisionGroups:TKraftRigidBodyCollisionGroups=[low(TKraftRigidBodyCollisionGroup)..high(TKraftRigidBodyCollisionGroup)];const aOnSphereCastFilterHook:TKraftOnSphereCastFilterHook=nil;const aCastProfilerData:PKraftCastProfilerData=nil):boolean; overload;
@@ -6509,6 +6562,11 @@ type TKraftForceMode=(kfmForce,        // The unit of the force parameter is app
        function SphereCast(const aSource:TKraftPosition;const aRadius:TKraftScalar;const aTarget:TKraftPosition;out aShape:TKraftShape;out aTime:TKraftScalar;out aPoint:TKraftPosition;out aNormal:TKraftVector3;const aCollisionGroups:TKraftRigidBodyCollisionGroups=[low(TKraftRigidBodyCollisionGroup)..high(TKraftRigidBodyCollisionGroup)];const aOnSphereCastFilterHook:TKraftOnSphereCastFilterHook=nil;const aCastProfilerData:PKraftCastProfilerData=nil):boolean; overload;
 
        function SphereCast(const aSource:TKraftPosition;const aRadius:TKraftScalar;const aTarget:TKraftPosition;out aShape:TKraftShape;out aTime:TKraftScalar;out aPoint:TKraftPosition;out aNormal,aSurfaceNormal:TKraftVector3;const aCollisionGroups:TKraftRigidBodyCollisionGroups=[low(TKraftRigidBodyCollisionGroup)..high(TKraftRigidBodyCollisionGroup)];const aOnSphereCastFilterHook:TKraftOnSphereCastFilterHook=nil;const aCastProfilerData:PKraftCastProfilerData=nil):boolean; overload;
+
+       // As above, and with a TKraftShapeMesh hit also the mesh and triangle index and the mesh filter, as with RayCast
+       function SphereCast(const aOrigin:TKraftPosition;const aRadius:TKraftScalar;const aDirection:TKraftVector3;const aMaxTime:TKraftScalar;out aShape:TKraftShape;out aTime:TKraftScalar;out aPoint:TKraftPosition;out aNormal,aSurfaceNormal:TKraftVector3;out aMeshIndex,aTriangleIndex:TKraftInt32;const aCollisionGroups:TKraftRigidBodyCollisionGroups=[low(TKraftRigidBodyCollisionGroup)..high(TKraftRigidBodyCollisionGroup)];const aOnSphereCastFilterHook:TKraftOnSphereCastFilterHook=nil;const aCastProfilerData:PKraftCastProfilerData=nil;const aOnMeshCastFilterHook:TKraftOnMeshCastFilterHook=nil):boolean; overload;
+
+       function SphereCast(const aSource:TKraftPosition;const aRadius:TKraftScalar;const aTarget:TKraftPosition;out aShape:TKraftShape;out aTime:TKraftScalar;out aPoint:TKraftPosition;out aNormal,aSurfaceNormal:TKraftVector3;out aMeshIndex,aTriangleIndex:TKraftInt32;const aCollisionGroups:TKraftRigidBodyCollisionGroups=[low(TKraftRigidBodyCollisionGroup)..high(TKraftRigidBodyCollisionGroup)];const aOnSphereCastFilterHook:TKraftOnSphereCastFilterHook=nil;const aCastProfilerData:PKraftCastProfilerData=nil;const aOnMeshCastFilterHook:TKraftOnMeshCastFilterHook=nil):boolean; overload;
 
        // Casts a shape from its current world transform linearly along a normalized direction through the
        // world and returns the first hit (nearest time of impact, hit point on the hit shape and its outward
@@ -33059,10 +33117,16 @@ begin
 
  fParallel:=false;
 
+ fBoundaryEdges:=nil;
+ fCountBoundaryEdges:=0;
+ fBoundaryEdgesValid:=false;
+
 end;
 
 destructor TKraftMesh.Destroy;
 begin
+
+ fBoundaryEdges:=nil;
 
  FreeAndNil(fVerticesHashMap);
 
@@ -33208,6 +33272,12 @@ begin
  end;
  fCountSkipListNodes:=0;
 
+ if aFreeMemory then begin
+  fBoundaryEdges:=nil;
+ end;
+ fCountBoundaryEdges:=0;
+ fBoundaryEdgesValid:=false;
+
  InvalidateUsers;
 
 end;
@@ -33230,6 +33300,10 @@ begin
  if FileFormatVersion<>KraftFileFormatVersion then begin
   raise EKraftInvalidFileFormatVersion.Create('Invalid file format version');
  end;
+
+ // Not in the stream, collected again when asked for
+ fCountBoundaryEdges:=0;
+ fBoundaryEdgesValid:=false;
 
  Flags:=0;
  AStream.ReadBuffer(Flags,SizeOf(TKraftUInt32));
@@ -33357,7 +33431,8 @@ begin
   AStream.ReadBuffer(fCountTriangles,SizeOf(TKraftInt32));
   SetLength(fTriangles,fCountTriangles);
   for Index:=0 to fCountTriangles-1 do begin
-   AStream.ReadBuffer(fTriangles[Index].Next,SizeOf(TKraftInt32));
+// AStream.ReadBuffer(fTriangles[Index].Next,SizeOf(TKraftInt32));
+   AStream.ReadBuffer(fTriangles[Index].SourceIndex,SizeOf(TKraftInt32));
    AStream.ReadBuffer(fTriangles[Index].Vertices[0],3*SizeOf(TKraftInt32));
    AStream.ReadBuffer(fTriangles[Index].Normals[0],3*SizeOf(TKraftInt32));
    AStream.ReadBuffer(fTriangles[Index].Center,3*SizeOf(TKraftScalar));
@@ -33650,7 +33725,8 @@ begin
    Triangle^.Radius:=Max(Vector3Dist(Triangle^.Center,Vertices[Triangle^.Vertices[0]]),Max(Vector3Dist(Triangle^.Center,Vertices[Triangle^.Vertices[1]]),Vector3Dist(Triangle^.Center,Vertices[Triangle^.Vertices[2]])));
    Triangle^.Plane.Normal:=Vector3NormEx(Vector3Cross(Vector3Sub(fVertices[Triangle^.Vertices[1]],fVertices[Triangle^.Vertices[0]]),Vector3Sub(fVertices[Triangle^.Vertices[2]],fVertices[Triangle^.Vertices[0]])));
    Triangle^.Plane.Distance:=-Vector3Dot(Triangle^.Plane.Normal,fVertices[Triangle^.Vertices[0]]);
-   Triangle^.Next:=-1;
+// Triangle^.Next:=-1;
+   Triangle^.SourceIndex:=result;
    if (Triangle^.Normals[0]>=0) and (Triangle^.Normals[1]>=0) and (Triangle^.Normals[2]>=0) then begin
     n:=Vector3NormEx(Vector3Avg(fNormals[Triangle^.Normals[0]],fNormals[Triangle^.Normals[1]],fNormals[Triangle^.Normals[2]]));
     if Vector3Dot(Triangle^.Plane.Normal,n)<0.0 then begin
@@ -33740,6 +33816,9 @@ var i:TKraftInt32;
     HasNormals:boolean;
 begin
 
+ fCountBoundaryEdges:=0;
+ fBoundaryEdgesValid:=false;
+
  HasNormals:=assigned(ANormals) and (ACountNormals>0) and assigned(ANormalIndices);
 
  fVertices:=nil;
@@ -33801,7 +33880,8 @@ begin
    Triangle^.EdgePlanes[2].Normal:=Vector3Cross(Triangle^.Plane.Normal,Vector3Sub(fVertices[Triangle^.Vertices[2]],fVertices[Triangle^.Vertices[1]]));
    Triangle^.EdgePlanes[2].Distance:=-Vector3Dot(Triangle^.EdgePlanes[2].Normal,fVertices[Triangle^.Vertices[2]]);
   end;
-  Triangle^.Next:=-1;
+//Triangle^.Next:=-1;
+  Triangle^.SourceIndex:=i;
  end;
 
 end;
@@ -33886,7 +33966,8 @@ var SrcPos:TKraftInt32;
      Triangle^.EdgePlanes[2].Normal:=Vector3Cross(Triangle^.Plane.Normal,Vector3Sub(fVertices[Triangle^.Vertices[2]],fVertices[Triangle^.Vertices[1]]));
      Triangle^.EdgePlanes[2].Distance:=-Vector3Dot(Triangle^.EdgePlanes[2].Normal,fVertices[Triangle^.Vertices[2]]);
     end;
-    Triangle^.Next:=-1;
+//  Triangle^.Next:=-1;
+    Triangle^.SourceIndex:=Counter;
    end;
   end;
  end;
@@ -34209,6 +34290,8 @@ var SrcPos:TKraftInt32;
  end;
 var OK:boolean;
 begin
+ fCountBoundaryEdges:=0;
+ fBoundaryEdgesValid:=false;
  OK:=false;
  if ASourceSize>SizeOf(TFileSignature) then begin
   SrcPos:=0;
@@ -34969,11 +35052,13 @@ end;
 
 procedure TKraftMesh.SplitTooLargeTriangles;
 type TTriangleQueue=TKraftQueue<TKraftInt32>;
-var TriangleIndex:TKraftInt32;
+//var TriangleIndex:TKraftInt32;
+var TriangleIndex,SourceIndex,CountTrianglesBefore:TKraftInt32;
     Area:TKraftScalar;
     Triangle:PKraftMeshTriangle;
     TriangleQueue:TTriangleQueue;
     Vertices,Normals,NewVertices,NewNormals:array[0..2] of TKraftInt32;
+    Midpoints:array[0..2] of TKraftVector3;
 begin
  if fTriangleAreaSplitThreshold>EPSILON then begin
 
@@ -35018,9 +35103,32 @@ begin
     Normals[1]:=Triangle^.Normals[1];
     Normals[2]:=Triangle^.Normals[2];
 
-    NewVertices[0]:=AddVertex(Vector3Avg(fVertices[Vertices[0]],fVertices[Vertices[1]])); // m0
+    // The pieces stand for the triangle which they were split from
+    SourceIndex:=Triangle^.SourceIndex;
+
+    // At the limit of precision a midpoint can round onto a corner or another midpoint. Keep the
+    // original triangle in that case, before changing it or adding a piece with two equal indices.
+    Midpoints[0]:=Vector3Avg(fVertices[Vertices[0]],fVertices[Vertices[1]]);
+    Midpoints[1]:=Vector3Avg(fVertices[Vertices[1]],fVertices[Vertices[2]]);
+    Midpoints[2]:=Vector3Avg(fVertices[Vertices[2]],fVertices[Vertices[0]]);
+    if Vector3CompareExact(Midpoints[0],fVertices[Vertices[0]]) or
+       Vector3CompareExact(Midpoints[0],fVertices[Vertices[1]]) or
+       Vector3CompareExact(Midpoints[1],fVertices[Vertices[1]]) or
+       Vector3CompareExact(Midpoints[1],fVertices[Vertices[2]]) or
+       Vector3CompareExact(Midpoints[2],fVertices[Vertices[2]]) or
+       Vector3CompareExact(Midpoints[2],fVertices[Vertices[0]]) or
+       Vector3CompareExact(Midpoints[0],Midpoints[1]) or
+       Vector3CompareExact(Midpoints[1],Midpoints[2]) or
+       Vector3CompareExact(Midpoints[2],Midpoints[0]) then begin
+     continue;
+    end;
+
+{   NewVertices[0]:=AddVertex(Vector3Avg(fVertices[Vertices[0]],fVertices[Vertices[1]])); // m0
     NewVertices[1]:=AddVertex(Vector3Avg(fVertices[Vertices[1]],fVertices[Vertices[2]])); // m1
-    NewVertices[2]:=AddVertex(Vector3Avg(fVertices[Vertices[2]],fVertices[Vertices[0]])); // m2
+    NewVertices[2]:=AddVertex(Vector3Avg(fVertices[Vertices[2]],fVertices[Vertices[0]])); // m2}
+    NewVertices[0]:=AddVertex(Midpoints[0]);
+    NewVertices[1]:=AddVertex(Midpoints[1]);
+    NewVertices[2]:=AddVertex(Midpoints[2]);
 
     NewNormals[0]:=AddNormal(Vector3Norm(Vector3Avg(fNormals[Normals[0]],fNormals[Normals[1]]))); // m0
     NewNormals[1]:=AddNormal(Vector3Norm(Vector3Avg(fNormals[Normals[1]],fNormals[Normals[2]]))); // m1
@@ -35056,6 +35164,7 @@ begin
     end;
 
     // The second triangle: m0,p1,m1
+    CountTrianglesBefore:=fCountTriangles;
     TriangleIndex:=AddTriangle(NewVertices[0], // m0
                                Vertices[1], // p1
                                NewVertices[1], // m1
@@ -35063,12 +35172,16 @@ begin
                                Normals[1], // p1
                                NewNormals[1]); // m1
     Triangle:=@fTriangles[TriangleIndex];
+    if TriangleIndex>=CountTrianglesBefore then begin
+     Triangle^.SourceIndex:=SourceIndex;
+    end;
     Area:=Vector3Length(Vector3Cross(Vector3Sub(fVertices[Triangle^.Vertices[1]],fVertices[Triangle^.Vertices[0]]),Vector3Sub(fVertices[Triangle^.Vertices[2]],fVertices[Triangle^.Vertices[0]])))*0.5;
     if Area>fTriangleAreaSplitThreshold then begin
      TriangleQueue.Enqueue(TriangleIndex); // Enqueue the second triangle, when it is still too large
     end;
 
     // The third triangle: m2,m1,p2
+    CountTrianglesBefore:=fCountTriangles;
     TriangleIndex:=AddTriangle(NewVertices[2],
                                NewVertices[1],
                                Vertices[2],
@@ -35076,12 +35189,16 @@ begin
                                NewNormals[1],
                                Normals[2]);
     Triangle:=@fTriangles[TriangleIndex];
+    if TriangleIndex>=CountTrianglesBefore then begin
+     Triangle^.SourceIndex:=SourceIndex;
+    end;
     Area:=Vector3Length(Vector3Cross(Vector3Sub(fVertices[Triangle^.Vertices[1]],fVertices[Triangle^.Vertices[0]]),Vector3Sub(fVertices[Triangle^.Vertices[2]],fVertices[Triangle^.Vertices[0]])))*0.5;
     if Area>fTriangleAreaSplitThreshold then begin
      TriangleQueue.Enqueue(TriangleIndex); // Enqueue the third triangle, when it is still too large
     end;
 
     // The fourth triangle: p0,m0,m2
+    CountTrianglesBefore:=fCountTriangles;
     TriangleIndex:=AddTriangle(Vertices[0],
                                NewVertices[0],
                                NewVertices[2],
@@ -35089,6 +35206,9 @@ begin
                                NewNormals[0],
                                NewNormals[2]);
     Triangle:=@fTriangles[TriangleIndex];
+    if TriangleIndex>=CountTrianglesBefore then begin
+     Triangle^.SourceIndex:=SourceIndex;
+    end;
     Area:=Vector3Length(Vector3Cross(Vector3Sub(fVertices[Triangle^.Vertices[1]],fVertices[Triangle^.Vertices[0]]),Vector3Sub(fVertices[Triangle^.Vertices[2]],fVertices[Triangle^.Vertices[0]])))*0.5;
     if Area>fTriangleAreaSplitThreshold then begin
      TriangleQueue.Enqueue(TriangleIndex); // Enqueue the fourth triangle, when it is still too large
@@ -35242,6 +35362,7 @@ var TriangleIndex,EdgeIndex,OtherPacked,OtherTriangleIndex,OtherEdgeIndex,
     Key:TKraftMeshTriangleVertices;
     EdgeHashMap:TKraftMeshTriangleVerticesHashMap;
     Triangle,OtherTriangle:PKraftMeshTriangle;
+    EdgePaired:array of boolean;
 
  procedure ClassifyEdge(const aTriangle,aNeighbor:PKraftMeshTriangle;const aEdgeIndex,aSharedVertexA,aSharedVertexB:TKraftInt32);
  var NeighborApexIndex,VertexIndex:TKraftInt32;
@@ -35283,6 +35404,12 @@ begin
  EdgeHashMap:=TKraftMeshTriangleVerticesHashMap.Create(-1);
  try
 
+  EdgePaired:=nil;
+  SetLength(EdgePaired,fCountTriangles*3);
+  for TriangleIndex:=0 to (fCountTriangles*3)-1 do begin
+   EdgePaired[TriangleIndex]:=false;
+  end;
+
   for TriangleIndex:=0 to fCountTriangles-1 do begin
    Triangle:=@fTriangles[TriangleIndex];
    for EdgeIndex:=0 to 2 do begin
@@ -35308,15 +35435,220 @@ begin
      OtherTriangle:=@fTriangles[OtherTriangleIndex];
      ClassifyEdge(Triangle,OtherTriangle,EdgeIndex,VertexA,VertexB);
      ClassifyEdge(OtherTriangle,Triangle,OtherEdgeIndex,VertexA,VertexB);
+     EdgePaired[(TriangleIndex*3)+EdgeIndex]:=true;
+     EdgePaired[(OtherTriangleIndex*3)+OtherEdgeIndex]:=true;
     end;
 
    end;
   end;
 
+  // The edges left without a neighbour, for LinkBoundaryEdges
+  fCountBoundaryEdges:=0;
+  for TriangleIndex:=0 to fCountTriangles-1 do begin
+   for EdgeIndex:=0 to 2 do begin
+    if not EdgePaired[(TriangleIndex*3)+EdgeIndex] then begin
+     if length(fBoundaryEdges)<=fCountBoundaryEdges then begin
+      SetLength(fBoundaryEdges,(fCountBoundaryEdges*2)+16);
+     end;
+     fBoundaryEdges[fCountBoundaryEdges]:=(TriangleIndex shl 2) or EdgeIndex;
+     inc(fCountBoundaryEdges);
+    end;
+   end;
+  end;
+  fBoundaryEdgesValid:=true;
+
  finally
+  EdgePaired:=nil;
   EdgeHashMap.Free;
  end;
 
+end;
+
+// The same as IdentifyEdges, only without classifying, for a mesh whose boundary edges are not known (loaded)
+procedure TKraftMesh.CollectBoundaryEdges;
+var TriangleIndex,EdgeIndex,OtherPacked,VertexA,VertexB:TKraftInt32;
+    Key:TKraftMeshTriangleVertices;
+    EdgeHashMap:TKraftMeshTriangleVerticesHashMap;
+    Triangle:PKraftMeshTriangle;
+    EdgePaired:array of boolean;
+begin
+ EdgeHashMap:=TKraftMeshTriangleVerticesHashMap.Create(-1);
+ try
+  EdgePaired:=nil;
+  SetLength(EdgePaired,fCountTriangles*3);
+  for TriangleIndex:=0 to (fCountTriangles*3)-1 do begin
+   EdgePaired[TriangleIndex]:=false;
+  end;
+  for TriangleIndex:=0 to fCountTriangles-1 do begin
+   Triangle:=@fTriangles[TriangleIndex];
+   for EdgeIndex:=0 to 2 do begin
+    VertexA:=Triangle^.Vertices[EdgeIndex];
+    VertexB:=Triangle^.Vertices[(EdgeIndex+1) mod 3];
+    if VertexA<=VertexB then begin
+     Key[0]:=VertexA;
+     Key[1]:=VertexB;
+    end else begin
+     Key[0]:=VertexB;
+     Key[1]:=VertexA;
+    end;
+    Key[2]:=-1;
+    OtherPacked:=EdgeHashMap[Key];
+    if OtherPacked<0 then begin
+     EdgeHashMap.Add(Key,(TriangleIndex shl 2) or EdgeIndex);
+    end else begin
+     EdgePaired[(TriangleIndex*3)+EdgeIndex]:=true;
+     EdgePaired[((OtherPacked shr 2)*3)+(OtherPacked and 3)]:=true;
+    end;
+   end;
+  end;
+  fCountBoundaryEdges:=0;
+  for TriangleIndex:=0 to fCountTriangles-1 do begin
+   for EdgeIndex:=0 to 2 do begin
+    if not EdgePaired[(TriangleIndex*3)+EdgeIndex] then begin
+     if length(fBoundaryEdges)<=fCountBoundaryEdges then begin
+      SetLength(fBoundaryEdges,(fCountBoundaryEdges*2)+16);
+     end;
+     fBoundaryEdges[fCountBoundaryEdges]:=(TriangleIndex shl 2) or EdgeIndex;
+     inc(fCountBoundaryEdges);
+    end;
+   end;
+  end;
+  fBoundaryEdgesValid:=true;
+ finally
+  EdgePaired:=nil;
+  EdgeHashMap.Free;
+ end;
+end;
+
+// As ClassifyEdge in IdentifyEdges, for a neighbour triangle in another mesh, given by its face normal and the
+// position of its vertex off the shared edge
+procedure TKraftMesh.ClassifyEdgeAgainstNeighbor(const aTriangle:PKraftMeshTriangle;const aEdgeIndex:TKraftInt32;const aNeighborNormal,aNeighborApex:TKraftVector3);
+const CoplanarCosineThreshold=0.9961947; // cos(5 degrees)
+      SignedDistanceEpsilon=1e-6;
+var CosAngle,SignedDistance:TKraftScalar;
+begin
+ aTriangle^.EdgeNeighborNormals[aEdgeIndex]:=aNeighborNormal;
+ CosAngle:=Vector3Dot(aTriangle^.Plane.Normal,aNeighborNormal);
+ if CosAngle>=CoplanarCosineThreshold then begin
+  aTriangle^.EdgeConvexity[aEdgeIndex]:=3; // flat / coplanar
+ end else begin
+  SignedDistance:=Vector3Dot(aTriangle^.Plane.Normal,aNeighborApex)+aTriangle^.Plane.Distance;
+  if SignedDistance<(-SignedDistanceEpsilon) then begin
+   aTriangle^.EdgeConvexity[aEdgeIndex]:=1; // convex
+  end else if SignedDistance>SignedDistanceEpsilon then begin
+   aTriangle^.EdgeConvexity[aEdgeIndex]:=2; // concave
+  end else begin
+   aTriangle^.EdgeConvexity[aEdgeIndex]:=3; // flat
+  end;
+ end;
+end;
+
+procedure TKraftMesh.ResetBoundaryEdges;
+var Index:TKraftInt32;
+    Triangle:PKraftMeshTriangle;
+begin
+ if not fBoundaryEdgesValid then begin
+  CollectBoundaryEdges;
+ end;
+ for Index:=0 to fCountBoundaryEdges-1 do begin
+  Triangle:=@fTriangles[fBoundaryEdges[Index] shr 2];
+  Triangle^.EdgeConvexity[fBoundaryEdges[Index] and 3]:=0;
+  Triangle^.EdgeNeighborNormals[fBoundaryEdges[Index] and 3]:=Triangle^.Plane.Normal;
+ end;
+end;
+
+function TKraftMesh.LinkBoundaryEdges(const aOtherMesh:TKraftMesh):TKraftInt32;
+var Index,EdgeIndex,OtherEdgeIndex,PackedEdge,OtherPackedEdge,VertexA,VertexB,OtherVertexA,OtherVertexB:TKraftInt32;
+    Key:TKraftMeshTriangleVertices;
+    PositionHashMap:TKraftMeshVectorHashMap;
+    EdgeHashMap:TKraftMeshTriangleVerticesHashMap;
+    Triangle,OtherTriangle:PKraftMeshTriangle;
+begin
+ result:=0;
+ if assigned(aOtherMesh) and (aOtherMesh<>self) then begin
+  if not fBoundaryEdgesValid then begin
+   CollectBoundaryEdges;
+  end;
+  if not aOtherMesh.fBoundaryEdgesValid then begin
+   aOtherMesh.CollectBoundaryEdges;
+  end;
+  if (fCountBoundaryEdges>0) and (aOtherMesh.fCountBoundaryEdges>0) then begin
+   PositionHashMap:=TKraftMeshVectorHashMap.Create(-1);
+   try
+    EdgeHashMap:=TKraftMeshTriangleVerticesHashMap.Create(-1);
+    try
+     // The boundary edges of the other mesh by their end points, the end points by their positions
+     for Index:=0 to aOtherMesh.fCountBoundaryEdges-1 do begin
+      PackedEdge:=aOtherMesh.fBoundaryEdges[Index];
+      OtherTriangle:=@aOtherMesh.fTriangles[PackedEdge shr 2];
+      EdgeIndex:=PackedEdge and 3;
+      VertexA:=OtherTriangle^.Vertices[EdgeIndex];
+      VertexB:=OtherTriangle^.Vertices[(EdgeIndex+1) mod 3];
+      // Use the same key on both sides even when the mesh has several vertices at one position
+      OtherVertexA:=PositionHashMap[aOtherMesh.fVertices[VertexA]];
+      if OtherVertexA<0 then begin
+       PositionHashMap.Add(aOtherMesh.fVertices[VertexA],VertexA);
+      end else begin
+       VertexA:=OtherVertexA;
+      end;
+      OtherVertexB:=PositionHashMap[aOtherMesh.fVertices[VertexB]];
+      if OtherVertexB<0 then begin
+       PositionHashMap.Add(aOtherMesh.fVertices[VertexB],VertexB);
+      end else begin
+       VertexB:=OtherVertexB;
+      end;
+      if VertexA<=VertexB then begin
+       Key[0]:=VertexA;
+       Key[1]:=VertexB;
+      end else begin
+       Key[0]:=VertexB;
+       Key[1]:=VertexA;
+      end;
+      Key[2]:=-1;
+      if EdgeHashMap[Key]<0 then begin
+       EdgeHashMap.Add(Key,PackedEdge);
+      end;
+     end;
+     // The boundary edges of this mesh with the same end points in the other mesh, classified on both sides
+     for Index:=0 to fCountBoundaryEdges-1 do begin
+      PackedEdge:=fBoundaryEdges[Index];
+      Triangle:=@fTriangles[PackedEdge shr 2];
+      EdgeIndex:=PackedEdge and 3;
+      OtherVertexA:=PositionHashMap[fVertices[Triangle^.Vertices[EdgeIndex]]];
+      OtherVertexB:=PositionHashMap[fVertices[Triangle^.Vertices[(EdgeIndex+1) mod 3]]];
+      if (OtherVertexA>=0) and (OtherVertexB>=0) and (OtherVertexA<>OtherVertexB) then begin
+       if OtherVertexA<=OtherVertexB then begin
+        Key[0]:=OtherVertexA;
+        Key[1]:=OtherVertexB;
+       end else begin
+        Key[0]:=OtherVertexB;
+        Key[1]:=OtherVertexA;
+       end;
+       Key[2]:=-1;
+       OtherPackedEdge:=EdgeHashMap[Key];
+       if OtherPackedEdge>=0 then begin
+        OtherTriangle:=@aOtherMesh.fTriangles[OtherPackedEdge shr 2];
+        OtherEdgeIndex:=OtherPackedEdge and 3;
+        ClassifyEdgeAgainstNeighbor(Triangle,
+                                    EdgeIndex,
+                                    OtherTriangle^.Plane.Normal,
+                                    aOtherMesh.fVertices[OtherTriangle^.Vertices[(OtherEdgeIndex+2) mod 3]]);
+        aOtherMesh.ClassifyEdgeAgainstNeighbor(OtherTriangle,
+                                               OtherEdgeIndex,
+                                               Triangle^.Plane.Normal,
+                                               fVertices[Triangle^.Vertices[(EdgeIndex+2) mod 3]]);
+        inc(result);
+       end;
+      end;
+     end;
+    finally
+     FreeAndNil(EdgeHashMap);
+    end;
+   finally
+    FreeAndNil(PositionHashMap);
+   end;
+  end;
+ end;
 end;
 
 procedure TKraftMesh.Finish(const aBVHBuildMode:TKraftMeshBVHBuildMode);
@@ -42050,6 +42382,11 @@ begin
 end;
 
 function TKraftShapeMesh.RayCast(var RayCastData:TKraftRayCastData):boolean;
+begin
+ result:=RayCast(RayCastData,nil);
+end;
+
+function TKraftShapeMesh.RayCast(var RayCastData:TKraftRayCastData;const aOnMeshCastFilterHook:TKraftOnMeshCastFilterHook):boolean;
 {$ifdef KraftShapeMeshCastUseTreeBVH}
 type TStack=TKraftDynamicFastNonRTTIStack<TKraftInt32>;
 var ShapeMeshTreeNodeIndex,MeshTreeNodeIndex,TriangleIndex:TKraftInt32;
@@ -42138,7 +42475,8 @@ begin
                                         v,
                                         w) then begin
                  p:=Vector3Add(Origin,Vector3ScalarMul(Direction,Time));
-                 if ((Time>=0.0) and (Time<=Nearest)) and (First or (Time<Nearest)) then begin
+//               if ((Time>=0.0) and (Time<=Nearest)) and (First or (Time<Nearest)) then begin
+                 if ((Time>=0.0) and (Time<=Nearest)) and (First or (Time<Nearest)) and ((not assigned(aOnMeshCastFilterHook)) or aOnMeshCastFilterHook(self,MeshIndex,Triangle^.SourceIndex)) then begin
                   First:=false;
                   Nearest:=Time;
                   if fSmoothNormalsAtCasting then begin
@@ -42161,6 +42499,8 @@ begin
                    RayCastData.Normal:=Normal;
                    RayCastData.SurfaceNormal:=Triangle^.Plane.Normal;
                   end;
+                  RayCastData.MeshIndex:=MeshIndex;
+                  RayCastData.TriangleIndex:=Triangle^.SourceIndex;
                   result:=true;
                  end;
                 end;
@@ -42334,7 +42674,8 @@ begin
                                        v,
                                        w) then begin
                 p:=Vector3Add(Origin,Vector3ScalarMul(Direction,Time));
-                if ((Time>=0.0) and (Time<=Nearest)) and (First or (Time<Nearest)) then begin
+//              if ((Time>=0.0) and (Time<=Nearest)) and (First or (Time<Nearest)) then begin
+                if ((Time>=0.0) and (Time<=Nearest)) and (First or (Time<Nearest)) and ((not assigned(aOnMeshCastFilterHook)) or aOnMeshCastFilterHook(self,MeshIndex,Triangle^.SourceIndex)) then begin
                  First:=false;
                  Nearest:=Time;
                  if fSmoothNormalsAtCasting then begin
@@ -42357,6 +42698,8 @@ begin
                   RayCastData.Normal:=Normal;
                   RayCastData.SurfaceNormal:=Triangle^.Plane.Normal;
                  end;
+                 RayCastData.MeshIndex:=MeshIndex;
+                 RayCastData.TriangleIndex:=Triangle^.SourceIndex;
                  result:=true;
                 end;
                end;
@@ -42450,6 +42793,11 @@ end;
 {$endif}
 
 function TKraftShapeMesh.SphereCast(var SphereCastData:TKraftSphereCastData):boolean;
+begin
+ result:=SphereCast(SphereCastData,nil);
+end;
+
+function TKraftShapeMesh.SphereCast(var SphereCastData:TKraftSphereCastData;const aOnMeshCastFilterHook:TKraftOnMeshCastFilterHook):boolean;
 {$ifdef KraftShapeMeshCastUseTreeBVH}
 type TStack=TKraftDynamicFastNonRTTIStack<TKraftInt32>;
 var ShapeMeshTreeNodeIndex,MeshTreeNodeIndex,TriangleIndex:TKraftInt32;
@@ -42543,7 +42891,8 @@ begin
                                       Normal,
                                       Time) then begin
                  p:=Vector3Add(Origin,Vector3ScalarMul(Direction,Time));
-                 if ((Time>=0.0) and (Time<=Nearest)) and (First or (Time<Nearest)) then begin
+//               if ((Time>=0.0) and (Time<=Nearest)) and (First or (Time<Nearest)) then begin
+                 if ((Time>=0.0) and (Time<=Nearest)) and (First or (Time<Nearest)) and ((not assigned(aOnMeshCastFilterHook)) or aOnMeshCastFilterHook(self,MeshIndex,Triangle^.SourceIndex)) then begin
                   First:=false;
                   Nearest:=Time;
                   SphereCastData.TimeOfImpact:=Time;
@@ -42558,6 +42907,8 @@ begin
                   end else begin
                    SphereCastData.SurfaceNormal:=Triangle^.Plane.Normal;
                   end;
+                  SphereCastData.MeshIndex:=MeshIndex;
+                  SphereCastData.TriangleIndex:=Triangle^.SourceIndex;
                   result:=true;
                  end;
                 end;
@@ -42580,7 +42931,8 @@ begin
                                        v,
                                        w) then begin
                   p:=Vector3Add(Origin,Vector3ScalarMul(Direction,Time));
-                  if ((Time>=0.0) and (Time<=Nearest)) and (First or (Time<Nearest)) then begin
+//                if ((Time>=0.0) and (Time<=Nearest)) and (First or (Time<Nearest)) then begin
+                  if ((Time>=0.0) and (Time<=Nearest)) and (First or (Time<Nearest)) and ((not assigned(aOnMeshCastFilterHook)) or aOnMeshCastFilterHook(self,MeshIndex,Triangle^.SourceIndex)) then begin
                    First:=false;
                    Nearest:=Time;
                    if fSmoothNormalsAtCasting then begin
@@ -42602,6 +42954,8 @@ begin
                     SphereCastData.Normal:=Normal;
                    end;
                    SphereCastData.SurfaceNormal:=TriangleNormal;
+                   SphereCastData.MeshIndex:=MeshIndex;
+                   SphereCastData.TriangleIndex:=Triangle^.SourceIndex;
                    result:=true;
                   end;
                  end;
@@ -42783,7 +43137,8 @@ begin
                                      Normal,
                                      Time) then begin
                 p:=Vector3Add(Origin,Vector3ScalarMul(Direction,Time));
-                if ((Time>=0.0) and (Time<=Nearest)) and (First or (Time<Nearest)) then begin
+//              if ((Time>=0.0) and (Time<=Nearest)) and (First or (Time<Nearest)) then begin
+                if ((Time>=0.0) and (Time<=Nearest)) and (First or (Time<Nearest)) and ((not assigned(aOnMeshCastFilterHook)) or aOnMeshCastFilterHook(self,MeshIndex,Triangle^.SourceIndex)) then begin
                  First:=false;
                  Nearest:=Time;
                  SphereCastData.TimeOfImpact:=Time;
@@ -42798,6 +43153,8 @@ begin
                  end else begin
                   SphereCastData.SurfaceNormal:=Triangle^.Plane.Normal;
                  end;
+                 SphereCastData.MeshIndex:=MeshIndex;
+                 SphereCastData.TriangleIndex:=Triangle^.SourceIndex;
                  result:=true;
                 end;
                end;
@@ -42820,7 +43177,8 @@ begin
                                       v,
                                       w) then begin
                  p:=Vector3Add(Origin,Vector3ScalarMul(Direction,Time));
-                 if ((Time>=0.0) and (Time<=Nearest)) and (First or (Time<Nearest)) then begin
+//               if ((Time>=0.0) and (Time<=Nearest)) and (First or (Time<Nearest)) then begin
+                 if ((Time>=0.0) and (Time<=Nearest)) and (First or (Time<Nearest)) and ((not assigned(aOnMeshCastFilterHook)) or aOnMeshCastFilterHook(self,MeshIndex,Triangle^.SourceIndex)) then begin
                   First:=false;
                   Nearest:=Time;
                   if fSmoothNormalsAtCasting then begin
@@ -42842,6 +43200,8 @@ begin
                    SphereCastData.Normal:=Normal;
                   end;
                   SphereCastData.SurfaceNormal:=TriangleNormal;
+                  SphereCastData.MeshIndex:=MeshIndex;
+                  SphereCastData.TriangleIndex:=Triangle^.SourceIndex;
                   result:=true;
                  end;
                 end;
@@ -74136,6 +74496,133 @@ begin
  end;
 end;
 
+function TKraft.RayCast(const aOrigin:TKraftPosition;const aDirection:TKraftVector3;const aMaxTime:TKraftScalar;out aShape:TKraftShape;out aTime:TKraftScalar;out aPoint:TKraftPosition;out aNormal,aSurfaceNormal:TKraftVector3;out aMeshIndex,aTriangleIndex:TKraftInt32;const aCollisionGroups:TKraftRigidBodyCollisionGroups;const aOnRayCastFilterHook:TKraftOnRayCastFilterHook;const aCastProfilerData:PKraftCastProfilerData;const aOnMeshCastFilterHook:TKraftOnMeshCastFilterHook):boolean;
+type TStack=TKraftDynamicFastNonRTTIStack<TKraftInt32>;
+var AABBTreeIndex:TKraftInt32;
+    AABBTree:TKraftDynamicAABBTree;
+    Stack:TStack;
+    NodeID:TKraftInt32;
+    Node:PKraftDynamicAABBTreeNode;
+    CurrentShape:TKraftShape;
+    RayCastData:TKraftRaycastData;
+    InvDirection{$ifdef KraftDoublePositions},BroadOrigin{$endif}:TKraftVector3;
+    NodeTime,ChildTime0,ChildTime1:TKraftScalar;
+    ChildHit0,ChildHit1:boolean;
+    LocalCountTotalTopLevelAccelerationStructureNodes:TKraftInt32;
+    LocalCountCheckedTopLevelAccelerationStructureNodes:TKraftInt32;
+    LocalCountCheckedTopLevelAccelerationStructureLeafs:TKraftInt32;
+begin
+ result:=false;
+ aTime:=aMaxTime;
+ aMeshIndex:=-1;
+ aTriangleIndex:=-1;
+ InvDirection:=Vector3Div(Vector3All,aDirection);
+{$ifdef KraftDoublePositions}
+ BroadOrigin:=Vector3FromPosition(aOrigin); // broadphase tests run against the single precision AABB tree (base-relative broadphase is Phase 4)
+{$endif}
+ Stack.Initialize;
+ try
+  RayCastData.CastProfilerData:=aCastProfilerData;
+  if assigned(aCastProfilerData) then begin
+   FillChar(aCastProfilerData^,SizeOf(TKraftCastProfilerData),#0);
+  end;
+  LocalCountTotalTopLevelAccelerationStructureNodes:=0;
+  LocalCountCheckedTopLevelAccelerationStructureNodes:=0;
+  LocalCountCheckedTopLevelAccelerationStructureLeafs:=0;
+  for AABBTreeIndex:=0 to 3 do begin
+   case AABBTreeIndex of
+    0:begin
+     AABBTree:=fStaticAABBTree;
+    end;
+    1:begin
+     AABBTree:=fSleepingAABBTree;
+    end;
+    2:begin
+     AABBTree:=fDynamicAABBTree;
+    end;
+    else begin
+     AABBTree:=fKinematicAABBTree;
+    end;
+   end;
+   if assigned(AABBTree) and (AABBTree.fRoot>=0) then begin
+    inc(LocalCountTotalTopLevelAccelerationStructureNodes,AABBTree.fNodeCount);
+    Stack.Clear;
+    Stack.Push(AABBTree.fRoot);
+    while Stack.Pop(NodeID) do begin
+     while NodeID>=0 do begin
+      Node:=@AABBTree.fNodes[NodeID];
+      if AABBRayIntersectionOpt(Node^.AABB,{$ifdef KraftDoublePositions}BroadOrigin{$else}aOrigin{$endif},InvDirection,NodeTime) and (NodeTime<=aTime) then begin
+       inc(LocalCountCheckedTopLevelAccelerationStructureNodes);
+       if Node^.Children[0]<0 then begin
+        inc(LocalCountCheckedTopLevelAccelerationStructureLeafs);
+        CurrentShape:=Node^.UserData;
+        RayCastData.Origin:=aOrigin;
+        RayCastData.Direction:=aDirection;
+        RayCastData.MaxTime:=aTime;
+        RayCastData.MeshIndex:=-1;
+        RayCastData.TriangleIndex:=-1;
+        if (assigned(CurrentShape) and (assigned(CurrentShape.fRigidBody) and ((CurrentShape.fRigidBody.fCollisionGroups*aCollisionGroups)<>[]))) and
+           (((CurrentShape.fShapeType=kstMesh) and assigned(aOnMeshCastFilterHook) and TKraftShapeMesh(CurrentShape).RayCast(RayCastData,aOnMeshCastFilterHook)) or
+            (((CurrentShape.fShapeType<>kstMesh) or not assigned(aOnMeshCastFilterHook)) and CurrentShape.RayCast(RayCastData))) then begin
+         if (assigned(aOnRayCastFilterHook) and aOnRayCastFilterHook(RayCastData.Point,RayCastData.Normal,RayCastData.TimeOfImpact,CurrentShape)) or not assigned(aOnRayCastFilterHook) then begin
+          if (result and (RayCastData.TimeOfImpact<aTime)) or not result then begin
+           result:=true;
+           aTime:=RayCastData.TimeOfImpact;
+           aPoint:=RayCastData.Point;
+           aNormal:=RayCastData.Normal;
+           aSurfaceNormal:=RayCastData.SurfaceNormal;
+           aMeshIndex:=RayCastData.MeshIndex;
+           aTriangleIndex:=RayCastData.TriangleIndex;
+           aShape:=CurrentShape;
+          end;
+         end;
+        end;
+       end else begin
+        ChildHit0:=AABBRayIntersectionOpt(AABBTree.fNodes[Node^.Children[0]].AABB,{$ifdef KraftDoublePositions}BroadOrigin{$else}aOrigin{$endif},InvDirection,ChildTime0) and (ChildTime0<=aTime);
+        ChildHit1:=AABBRayIntersectionOpt(AABBTree.fNodes[Node^.Children[1]].AABB,{$ifdef KraftDoublePositions}BroadOrigin{$else}aOrigin{$endif},InvDirection,ChildTime1) and (ChildTime1<=aTime);
+        if ChildHit0 and ChildHit1 then begin
+         if ChildTime0<=ChildTime1 then begin
+          Stack.Push(Node^.Children[1]);
+          NodeID:=Node^.Children[0];
+         end else begin
+          Stack.Push(Node^.Children[0]);
+          NodeID:=Node^.Children[1];
+         end;
+         continue;
+        end else if ChildHit0 then begin
+         NodeID:=Node^.Children[0];
+         continue;
+        end else if ChildHit1 then begin
+         NodeID:=Node^.Children[1];
+         continue;
+        end;
+       end;
+      end;
+      break;
+     end;
+    end;
+   end;
+  end;
+  if assigned(aCastProfilerData) then begin
+   inc(aCastProfilerData^.CountTotalTopLevelAccelerationStructureNodes,LocalCountTotalTopLevelAccelerationStructureNodes);
+   inc(aCastProfilerData^.CountCheckedTopLevelAccelerationStructureNodes,LocalCountCheckedTopLevelAccelerationStructureNodes);
+   inc(aCastProfilerData^.CountCheckedTopLevelAccelerationStructureLeafs,LocalCountCheckedTopLevelAccelerationStructureLeafs);
+  end;
+ finally
+  Stack.Finalize;
+ end;
+end;
+
+function TKraft.RayCast(const aSource,aTarget:TKraftPosition;out aShape:TKraftShape;out aTime:TKraftScalar;out aPoint:TKraftPosition;out aNormal,aSurfaceNormal:TKraftVector3;out aMeshIndex,aTriangleIndex:TKraftInt32;const aCollisionGroups:TKraftRigidBodyCollisionGroups;const aOnRayCastFilterHook:TKraftOnRayCastFilterHook;const aCastProfilerData:PKraftCastProfilerData;const aOnMeshCastFilterHook:TKraftOnMeshCastFilterHook):boolean;
+var Len:TKraftScalar;
+begin
+ Len:={$ifdef KraftDoublePositions}Vector3Length(Vector3SubPosition(aTarget,aSource)){$else}Vector3Dist(aSource,aTarget){$endif};
+ result:=RayCast(aSource,Vector3Norm({$ifdef KraftDoublePositions}Vector3SubPosition(aTarget,aSource){$else}Vector3Sub(aTarget,aSource){$endif}),Len,aShape,aTime,aPoint,aNormal,aSurfaceNormal,aMeshIndex,aTriangleIndex,aCollisionGroups,aOnRayCastFilterHook,aCastProfilerData,aOnMeshCastFilterHook);
+ if result then begin
+  aTime:=aTime/Len;
+ end;
+end;
+
 function TKraft.SphereCast(const aOrigin:TKraftPosition;const aRadius:TKraftScalar;const aDirection:TKraftVector3;const aMaxTime:TKraftScalar;out aShape:TKraftShape;out aTime:TKraftScalar;out aPoint:TKraftPosition;out aNormal:TKraftVector3;const aCollisionGroups:TKraftRigidBodyCollisionGroups;const aOnSphereCastFilterHook:TKraftOnSphereCastFilterHook;const aCastProfilerData:PKraftCastProfilerData):boolean;
 type TStack=TKraftDynamicFastNonRTTIStack<TKraftInt32>;
 var AABBTreeIndex:TKraftInt32;
@@ -74370,6 +74857,134 @@ var Len:TKraftScalar;
 begin
  Len:={$ifdef KraftDoublePositions}Vector3Length(Vector3SubPosition(aTarget,aSource)){$else}Vector3Dist(aSource,aTarget){$endif};
  result:=SphereCast(aSource,aRadius,Vector3Norm({$ifdef KraftDoublePositions}Vector3SubPosition(aTarget,aSource){$else}Vector3Sub(aTarget,aSource){$endif}),{$ifdef KraftDoublePositions}Vector3Length(Vector3SubPosition(aTarget,aSource)){$else}Vector3Dist(aSource,aTarget){$endif},aShape,aTime,aPoint,aNormal,aSurfaceNormal,aCollisionGroups,aOnSphereCastFilterHook,aCastProfilerData);
+ if result then begin
+  aTime:=aTime/Len;
+ end;
+end;
+
+function TKraft.SphereCast(const aOrigin:TKraftPosition;const aRadius:TKraftScalar;const aDirection:TKraftVector3;const aMaxTime:TKraftScalar;out aShape:TKraftShape;out aTime:TKraftScalar;out aPoint:TKraftPosition;out aNormal,aSurfaceNormal:TKraftVector3;out aMeshIndex,aTriangleIndex:TKraftInt32;const aCollisionGroups:TKraftRigidBodyCollisionGroups;const aOnSphereCastFilterHook:TKraftOnSphereCastFilterHook;const aCastProfilerData:PKraftCastProfilerData;const aOnMeshCastFilterHook:TKraftOnMeshCastFilterHook):boolean;
+type TStack=TKraftDynamicFastNonRTTIStack<TKraftInt32>;
+var AABBTreeIndex:TKraftInt32;
+    AABBTree:TKraftDynamicAABBTree;
+    Stack:TStack;
+    NodeID:TKraftInt32;
+    Node:PKraftDynamicAABBTreeNode;
+    CurrentShape:TKraftShape;
+    SphereCastData:TKraftSpherecastData;
+    InvDirection{$ifdef KraftDoublePositions},BroadOrigin{$endif}:TKraftVector3;
+    NodeTime,ChildTime0,ChildTime1:TKraftScalar;
+    ChildHit0,ChildHit1:boolean;
+    LocalCountTotalTopLevelAccelerationStructureNodes:TKraftInt32;
+    LocalCountCheckedTopLevelAccelerationStructureNodes:TKraftInt32;
+    LocalCountCheckedTopLevelAccelerationStructureLeafs:TKraftInt32;
+begin
+ result:=false;
+ aTime:=aMaxTime;
+ aMeshIndex:=-1;
+ aTriangleIndex:=-1;
+ InvDirection:=Vector3Div(Vector3All,aDirection);
+{$ifdef KraftDoublePositions}
+ BroadOrigin:=Vector3FromPosition(aOrigin); // broadphase tests run against the single precision AABB tree (base-relative broadphase is Phase 4)
+{$endif}
+ Stack.Initialize;
+ try
+  SphereCastData.CastProfilerData:=aCastProfilerData;
+  if assigned(aCastProfilerData) then begin
+   FillChar(aCastProfilerData^,SizeOf(TKraftCastProfilerData),#0);
+  end;
+  LocalCountTotalTopLevelAccelerationStructureNodes:=0;
+  LocalCountCheckedTopLevelAccelerationStructureNodes:=0;
+  LocalCountCheckedTopLevelAccelerationStructureLeafs:=0;
+  for AABBTreeIndex:=0 to 3 do begin
+   case AABBTreeIndex of
+    0:begin
+     AABBTree:=fStaticAABBTree;
+    end;
+    1:begin
+     AABBTree:=fSleepingAABBTree;
+    end;
+    2:begin
+     AABBTree:=fDynamicAABBTree;
+    end;
+    else begin
+     AABBTree:=fKinematicAABBTree;
+    end;
+   end;
+   if assigned(AABBTree) and (AABBTree.fRoot>=0) then begin
+    inc(LocalCountTotalTopLevelAccelerationStructureNodes,AABBTree.fNodeCount);
+    Stack.Clear;
+    Stack.Push(AABBTree.fRoot);
+    while Stack.Pop(NodeID) do begin
+     while NodeID>=0 do begin
+      Node:=@AABBTree.fNodes[NodeID];
+      if SphereCastAABBIntersectionOpt({$ifdef KraftDoublePositions}BroadOrigin{$else}aOrigin{$endif},aRadius,InvDirection,Node^.AABB,NodeTime) and (NodeTime<=aTime) then begin
+       inc(LocalCountCheckedTopLevelAccelerationStructureNodes);
+       if Node^.Children[0]<0 then begin
+        inc(LocalCountCheckedTopLevelAccelerationStructureLeafs);
+        CurrentShape:=Node^.UserData;
+        SphereCastData.Origin:=aOrigin;
+        SphereCastData.Radius:=aRadius;
+        SphereCastData.Direction:=aDirection;
+        SphereCastData.MaxTime:=aTime;
+        SphereCastData.MeshIndex:=-1;
+        SphereCastData.TriangleIndex:=-1;
+        if (assigned(CurrentShape) and (assigned(CurrentShape.fRigidBody) and ((CurrentShape.fRigidBody.fCollisionGroups*aCollisionGroups)<>[]))) and
+           (((CurrentShape.fShapeType=kstMesh) and assigned(aOnMeshCastFilterHook) and TKraftShapeMesh(CurrentShape).SphereCast(SphereCastData,aOnMeshCastFilterHook)) or
+            (((CurrentShape.fShapeType<>kstMesh) or not assigned(aOnMeshCastFilterHook)) and CurrentShape.SphereCast(SphereCastData))) then begin
+         if (assigned(aOnSphereCastFilterHook) and aOnSphereCastFilterHook(SphereCastData.Point,SphereCastData.Normal,SphereCastData.TimeOfImpact,CurrentShape)) or not assigned(aOnSphereCastFilterHook) then begin
+          if (result and (SphereCastData.TimeOfImpact<aTime)) or not result then begin
+           result:=true;
+           aTime:=SphereCastData.TimeOfImpact;
+           aPoint:=SphereCastData.Point;
+           aNormal:=SphereCastData.Normal;
+           aSurfaceNormal:=SphereCastData.SurfaceNormal;
+           aMeshIndex:=SphereCastData.MeshIndex;
+           aTriangleIndex:=SphereCastData.TriangleIndex;
+           aShape:=CurrentShape;
+          end;
+         end;
+        end;
+       end else begin
+        ChildHit0:=SphereCastAABBIntersectionOpt({$ifdef KraftDoublePositions}BroadOrigin{$else}aOrigin{$endif},aRadius,InvDirection,AABBTree.fNodes[Node^.Children[0]].AABB,ChildTime0) and (ChildTime0<=aTime);
+        ChildHit1:=SphereCastAABBIntersectionOpt({$ifdef KraftDoublePositions}BroadOrigin{$else}aOrigin{$endif},aRadius,InvDirection,AABBTree.fNodes[Node^.Children[1]].AABB,ChildTime1) and (ChildTime1<=aTime);
+        if ChildHit0 and ChildHit1 then begin
+         if ChildTime0<=ChildTime1 then begin
+          Stack.Push(Node^.Children[1]);
+          NodeID:=Node^.Children[0];
+         end else begin
+          Stack.Push(Node^.Children[0]);
+          NodeID:=Node^.Children[1];
+         end;
+         continue;
+        end else if ChildHit0 then begin
+         NodeID:=Node^.Children[0];
+         continue;
+        end else if ChildHit1 then begin
+         NodeID:=Node^.Children[1];
+         continue;
+        end;
+       end;
+      end;
+      break;
+     end;
+    end;
+   end;
+  end;
+  if assigned(aCastProfilerData) then begin
+   inc(aCastProfilerData^.CountTotalTopLevelAccelerationStructureNodes,LocalCountTotalTopLevelAccelerationStructureNodes);
+   inc(aCastProfilerData^.CountCheckedTopLevelAccelerationStructureNodes,LocalCountCheckedTopLevelAccelerationStructureNodes);
+   inc(aCastProfilerData^.CountCheckedTopLevelAccelerationStructureLeafs,LocalCountCheckedTopLevelAccelerationStructureLeafs);
+  end;
+ finally
+  Stack.Finalize;
+ end;
+end;
+
+function TKraft.SphereCast(const aSource:TKraftPosition;const aRadius:TKraftScalar;const aTarget:TKraftPosition;out aShape:TKraftShape;out aTime:TKraftScalar;out aPoint:TKraftPosition;out aNormal,aSurfaceNormal:TKraftVector3;out aMeshIndex,aTriangleIndex:TKraftInt32;const aCollisionGroups:TKraftRigidBodyCollisionGroups;const aOnSphereCastFilterHook:TKraftOnSphereCastFilterHook;const aCastProfilerData:PKraftCastProfilerData;const aOnMeshCastFilterHook:TKraftOnMeshCastFilterHook):boolean;
+var Len:TKraftScalar;
+begin
+ Len:={$ifdef KraftDoublePositions}Vector3Length(Vector3SubPosition(aTarget,aSource)){$else}Vector3Dist(aSource,aTarget){$endif};
+ result:=SphereCast(aSource,aRadius,Vector3Norm({$ifdef KraftDoublePositions}Vector3SubPosition(aTarget,aSource){$else}Vector3Sub(aTarget,aSource){$endif}),{$ifdef KraftDoublePositions}Vector3Length(Vector3SubPosition(aTarget,aSource)){$else}Vector3Dist(aSource,aTarget){$endif},aShape,aTime,aPoint,aNormal,aSurfaceNormal,aMeshIndex,aTriangleIndex,aCollisionGroups,aOnSphereCastFilterHook,aCastProfilerData,aOnMeshCastFilterHook);
  if result then begin
   aTime:=aTime/Len;
  end;
