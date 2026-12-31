@@ -1,7 +1,7 @@
 (******************************************************************************
  *                            KRAFT PHYSICS ENGINE                            *
  ******************************************************************************
- *                        Version 2026-12-30-15-41-0000                       *
+ *                        Version 2026-12-31-08-54-0000                       *
  ******************************************************************************
  *                                zlib license                                *
  *============================================================================*
@@ -2968,6 +2968,7 @@ type TKraftForceMode=(kfmForce,        // The unit of the force parameter is app
       private
        fMeshes:TKraftMeshArray;
        fCountMeshes:TKraftInt32;
+       fMeshHasProxy:array of boolean; // which slots were in the last tree over several meshes
 {$ifdef KraftShapeMeshCastUseTreeBVH}
        fTreeNodes:TKraftMeshTreeNodes;
        fCountTreeNodes:TKraftInt32;
@@ -41836,7 +41837,8 @@ begin
  SetLength(fTreeNodes,1);
  fTreeNodes[0].AABB:=fMeshes[0].fAABB;
  fTreeNodes[0].FirstLeftChild:=-1;
- fTreeNodes[0].FirstTriangleIndex:=-1;
+// fTreeNodes[0].FirstTriangleIndex:=-1;
+ fTreeNodes[0].FirstTriangleIndex:=0; // the mesh index of the only leaf
  fTreeNodes[0].CountTriangles:=0;
 
  fCountTreeNodes:=1;
@@ -41893,7 +41895,8 @@ begin
   SetLength(fTreeNodes,1);
   fTreeNodes[0].AABB:=fMeshes[0].fAABB;
   fTreeNodes[0].FirstLeftChild:=-1;
-  fTreeNodes[0].FirstTriangleIndex:=-1;
+//  fTreeNodes[0].FirstTriangleIndex:=-1;
+  fTreeNodes[0].FirstTriangleIndex:=0; // the mesh index of the only leaf
   fTreeNodes[0].CountTriangles:=0;
   fCountTreeNodes:=1;
   fTreeNodeRoot:=0;
@@ -42020,6 +42023,17 @@ begin
   for Index:=1 to fCountMeshes-1 do begin
    AABBDirectCombine(fShapeAABB,fMeshes[Index].fAABB);
   end;
+  // Finish also calls UpdateShapeAABB. A slot can acquire or lose its first
+  // triangle with unchanged bounds, even if the total number of leaves stays
+  // the same. Other geometry changes still require MarkAsDirty.
+  if (fCountMeshes>1) and not fDirty then begin
+   for Index:=0 to fCountMeshes-1 do begin
+    if fMeshHasProxy[Index]<>(fMeshes[Index].fCountTriangles>0) then begin
+     fDirty:=true;
+     break;
+    end;
+   end;
+  end;
   if fCountMeshes=1 then begin
 {$ifdef KraftShapeMeshCastUseTreeBVH}
    fTreeNodes[0].AABB:=fMeshes[0].fAABB;
@@ -42030,6 +42044,9 @@ begin
    try
     RandomOrderIndices:=nil;
     try
+     if length(fMeshHasProxy)<>fCountMeshes then begin
+      SetLength(fMeshHasProxy,fCountMeshes);
+     end;
      SetLength(RandomOrderIndices,fCountMeshes);
      for Index:=0 to fCountMeshes-1 do begin
       RandomOrderIndices[Index]:=Index;
@@ -42046,7 +42063,12 @@ begin
      end;
      for Index:=0 to fCountMeshes-1 do begin
       TemporaryIndex:=RandomOrderIndices[Index];
-      DynamicAABBTree.CreateProxy(fMeshes[TemporaryIndex].AABB,Pointer(TKraftPtrInt(TemporaryIndex+1)));
+//    DynamicAABBTree.CreateProxy(fMeshes[TemporaryIndex].AABB,Pointer(TKraftPtrInt(TemporaryIndex+1)));
+      // Preserve the original slot numbers while skipping meshes without triangles.
+      fMeshHasProxy[TemporaryIndex]:=fMeshes[TemporaryIndex].fCountTriangles>0;
+      if fMeshHasProxy[TemporaryIndex] then begin
+       DynamicAABBTree.CreateProxy(fMeshes[TemporaryIndex].AABB,Pointer(TKraftPtrInt(TemporaryIndex+1)));
+      end;
      end;
     finally
      RandomOrderIndices:=nil;
@@ -42071,15 +42093,24 @@ begin
      end;
 
      fCountTreeNodes:=0;
-     fTreeNodeRoot:=0;
+//   fTreeNodeRoot:=0;
+     fTreeNodeRoot:=-1;
      SetLength(fTreeNodes,length(DynamicAABBTreeNodes));
 
      DynamicAABBTreeNodeStack:=TDynamicAABBTreeNodeStack.Create;
      try
-      NewDynamicAABBTreeNodeStackItem.DynamicAABBTreeNodeIndex:=DynamicAABBTree.Root;
+{     NewDynamicAABBTreeNodeStackItem.DynamicAABBTreeNodeIndex:=DynamicAABBTree.Root;
       NewDynamicAABBTreeNodeStackItem.NodeIndex:=fCountTreeNodes;
       inc(fCountTreeNodes);
-      DynamicAABBTreeNodeStack.Push(NewDynamicAABBTreeNodeStackItem);
+      DynamicAABBTreeNodeStack.Push(NewDynamicAABBTreeNodeStackItem);}
+      // No root and no space for a root when all mesh slots are empty.
+      if DynamicAABBTree.Root>=0 then begin
+       fTreeNodeRoot:=0;
+       NewDynamicAABBTreeNodeStackItem.DynamicAABBTreeNodeIndex:=DynamicAABBTree.Root;
+       NewDynamicAABBTreeNodeStackItem.NodeIndex:=fCountTreeNodes;
+       inc(fCountTreeNodes);
+       DynamicAABBTreeNodeStack.Push(NewDynamicAABBTreeNodeStackItem);
+      end;
 
       while DynamicAABBTreeNodeStack.Pop(CurrentDynamicAABBTreeNodeStackItem) do begin
        if CurrentDynamicAABBTreeNodeStackItem.DynamicAABBTreeNodeIndex>=0 then begin

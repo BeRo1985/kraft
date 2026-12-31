@@ -412,6 +412,175 @@ begin
  end;
 end;
 
+// A shape with empty meshes between its filled ones (empty ones are left out of the tree over the meshes) hits
+// exactly what the shape of the filled ones alone hits, with the mesh indices of their places; a mesh which
+// becomes filled and empty again in place is found and left out after each rebuild of that tree
+procedure TestEmptyMeshes;
+var PhysicsA,PhysicsB:TKraft;
+    Floor,Roof,Top,EmptyA,EmptyB,EmptyC,EmptyD:TKraftMesh;
+    BodyA,BodyB:TKraftRigidBody;
+    ShapeA,ShapeB:TKraftShapeMesh;
+    Shape:TKraftShape;
+    MeshIndexA,TriangleIndexA,MeshIndexB,TriangleIndexB,CellX,CellZ,CountSame,CountTotal,Pass:longint;
+    X,Z,TimeA,TimeB:TKraftScalar;
+    PointA,PointB,NormalA,NormalB,SurfaceNormalA,SurfaceNormalB:TKraftVector3;
+    HitA,HitB:boolean;
+    Meshes:TKraftMeshArray;
+ function BuildQuad(const aHeight,aSize:TKraftScalar):TKraftMesh;
+ var v0,v1,v2,v3:longint;
+ begin
+  result:=TKraftMesh.Create(nil);
+  result.DoubleSided:=false;
+  v0:=result.AddVertex(Vector3(-aSize,aHeight,-aSize));
+  v1:=result.AddVertex(Vector3(-aSize,aHeight,aSize));
+  v2:=result.AddVertex(Vector3(aSize,aHeight,-aSize));
+  v3:=result.AddVertex(Vector3(aSize,aHeight,aSize));
+  result.AddTriangle(v0,v1,v2);
+  result.AddTriangle(v2,v1,v3);
+  result.Finish;
+ end;
+ function BuildEmpty:TKraftMesh;
+ begin
+  result:=TKraftMesh.Create(nil);
+  result.Finish;
+ end;
+ // The mesh index of shape A at its place in shape B
+ function MappedMeshIndex(const aMeshIndex:longint):longint;
+ begin
+  case aMeshIndex of
+   0:begin
+    result:=1;
+   end;
+   1:begin
+    result:=3;
+   end;
+   else begin
+    result:=aMeshIndex;
+   end;
+  end;
+ end;
+ procedure Exchange(const aIndex:TKraftInt32;const aMesh:TKraftMesh);
+ begin
+  aMesh.RegisterUser(PhysicsB);
+  Meshes[aIndex].UnregisterUser(PhysicsB);
+  Meshes[aIndex]:=aMesh;
+ end;
+ procedure Rebuild;
+ begin
+  ShapeB.MarkAsDirty;
+  ShapeB.UpdateShapeAABB;
+  BodyB.Finish;
+  PhysicsB.InvalidateShapes;
+  PhysicsB.Step(1.0/60.0);
+ end;
+begin
+ Floor:=BuildQuad(0.0,4.0);
+ Roof:=BuildQuad(2.0,2.0);
+ Top:=BuildQuad(3.0,1.0);
+ EmptyA:=BuildEmpty;
+ EmptyB:=BuildEmpty;
+ EmptyC:=BuildEmpty;
+ EmptyD:=BuildEmpty;
+ PhysicsA:=TKraft.Create(-1);
+ PhysicsB:=TKraft.Create(-1);
+ try
+  BodyA:=TKraftRigidBody.Create(PhysicsA);
+  BodyA.SetRigidBodyType(krbtSTATIC);
+  ShapeA:=TKraftShapeMesh.Create(PhysicsA,BodyA,[Floor,Roof]);
+  ShapeA.Finish;
+  BodyA.Finish;
+  PhysicsA.Step(1.0/60.0);
+
+  BodyB:=TKraftRigidBody.Create(PhysicsB);
+  BodyB.SetRigidBodyType(krbtSTATIC);
+  ShapeB:=TKraftShapeMesh.Create(PhysicsB,BodyB,[EmptyA,Floor,EmptyB,Roof,EmptyC]);
+  ShapeB.Finish;
+  BodyB.Finish;
+  PhysicsB.Step(1.0/60.0);
+
+  // Rays and sphere casts over a grid across the edges of both quads and beyond them
+  for Pass:=0 to 1 do begin
+   CountSame:=0;
+   CountTotal:=0;
+   for CellZ:=-10 to 10 do begin
+    for CellX:=-10 to 10 do begin
+     X:=CellX*0.5;
+     Z:=CellZ*0.5;
+     if Pass=0 then begin
+      HitA:=PhysicsA.RayCast(Vector3(X,5.0,Z),Vector3(0.0,-1.0,0.0),10.0,Shape,TimeA,PointA,NormalA,SurfaceNormalA,MeshIndexA,TriangleIndexA);
+      HitB:=PhysicsB.RayCast(Vector3(X,5.0,Z),Vector3(0.0,-1.0,0.0),10.0,Shape,TimeB,PointB,NormalB,SurfaceNormalB,MeshIndexB,TriangleIndexB);
+     end else begin
+      HitA:=PhysicsA.SphereCast(Vector3(X,5.0,Z),0.25,Vector3(0.0,-1.0,0.0),10.0,Shape,TimeA,PointA,NormalA,SurfaceNormalA,MeshIndexA,TriangleIndexA);
+      HitB:=PhysicsB.SphereCast(Vector3(X,5.0,Z),0.25,Vector3(0.0,-1.0,0.0),10.0,Shape,TimeB,PointB,NormalB,SurfaceNormalB,MeshIndexB,TriangleIndexB);
+     end;
+     inc(CountTotal);
+     if (HitA=HitB) and
+        ((not HitA) or
+         ((TimeA=TimeB) and SameVector(PointA,PointB) and SameVector(NormalA,NormalB) and
+          SameVector(SurfaceNormalA,SurfaceNormalB) and
+          (MappedMeshIndex(MeshIndexA)=MeshIndexB) and (TriangleIndexA=TriangleIndexB))) then begin
+      inc(CountSame);
+     end;
+    end;
+   end;
+   if Pass=0 then begin
+    WriteLn('  rays with empty meshes beside: ',CountSame,' of ',CountTotal,' the same');
+    Check('rays over a shape with empty meshes hit the same as without them, at the places of the meshes',CountSame=CountTotal);
+   end else begin
+    WriteLn('  sphere casts with empty meshes beside: ',CountSame,' of ',CountTotal,' the same');
+    Check('sphere casts over a shape with empty meshes hit the same as without them, at the places of the meshes',CountSame=CountTotal);
+   end;
+  end;
+
+  // An empty place filled: found after the rebuild of the tree over the meshes
+  // (the array of the meshes is shared with the shape, as a host application exchanges its meshes in place)
+  Meshes:=ShapeB.Meshes;
+  Exchange(2,Top);
+  Rebuild;
+  HitB:=PhysicsB.RayCast(Vector3(0.5,5.0,0.5),Vector3(0.0,-1.0,0.0),10.0,Shape,TimeB,PointB,NormalB,SurfaceNormalB,MeshIndexB,TriangleIndexB);
+  Check('a mesh filled in place of an empty one is hit',HitB and (Shape=ShapeB) and (MeshIndexB=2) and (abs(TimeB-2.0)<1e-5));
+  HitB:=PhysicsB.SphereCast(Vector3(0.5,5.0,0.5),0.25,Vector3(0.0,-1.0,0.0),10.0,Shape,TimeB,PointB,NormalB,SurfaceNormalB,MeshIndexB,TriangleIndexB);
+  Check('a sphere cast hits the mesh filled in place of an empty one',HitB and (MeshIndexB=2) and (abs(TimeB-1.75)<1e-4));
+
+  // And empty again: left out, the roof below hit as before
+  Exchange(2,EmptyD);
+  Rebuild;
+  HitB:=PhysicsB.RayCast(Vector3(0.5,5.0,0.5),Vector3(0.0,-1.0,0.0),10.0,Shape,TimeB,PointB,NormalB,SurfaceNormalB,MeshIndexB,TriangleIndexB);
+  Check('the place emptied again is left out, the roof below it is hit',HitB and (MeshIndexB=3) and (abs(TimeB-3.0)<1e-5));
+
+  // All of them empty: nothing hit, without a fault
+  Exchange(1,EmptyA);
+  Exchange(3,EmptyC);
+  Meshes:=nil;
+  Rebuild;
+  HitB:=PhysicsB.RayCast(Vector3(0.5,5.0,0.5),Vector3(0.0,-1.0,0.0),10.0,Shape,TimeB,PointB,NormalB,SurfaceNormalB,MeshIndexB,TriangleIndexB);
+  Check('a shape of empty meshes alone is not hit',(not HitB) and (MeshIndexB=-1) and (TriangleIndexB=-1));
+  HitB:=PhysicsB.SphereCast(Vector3(0.5,5.0,0.5),0.25,Vector3(0.0,-1.0,0.0),10.0,Shape,TimeB,PointB,NormalB,SurfaceNormalB,MeshIndexB,TriangleIndexB);
+  Check('a sphere cast misses a shape of empty meshes alone',(not HitB) and (MeshIndexB=-1) and (TriangleIndexB=-1));
+
+  // Body.Finish updates the shape bounds. It must also restore a missing leaf.
+  Meshes:=ShapeB.Meshes;
+  Exchange(2,Top);
+  Meshes:=nil;
+  BodyB.Finish;
+  PhysicsB.InvalidateShapes;
+  PhysicsB.Step(1.0/60.0);
+  HitB:=PhysicsB.RayCast(Vector3(0.5,5.0,0.5),Vector3(0.0,-1.0,0.0),10.0,Shape,TimeB,PointB,NormalB,SurfaceNormalB,MeshIndexB,TriangleIndexB);
+  Check('body finish restores a slot after all meshes were empty',HitB and (Shape=ShapeB) and (MeshIndexB=2) and (abs(TimeB-2.0)<1e-5));
+
+ finally
+  FreeAndNil(PhysicsB);
+  FreeAndNil(PhysicsA);
+  FreeAndNil(Floor);
+  FreeAndNil(Roof);
+  FreeAndNil(Top);
+  FreeAndNil(EmptyA);
+  FreeAndNil(EmptyB);
+  FreeAndNil(EmptyC);
+  FreeAndNil(EmptyD);
+ end;
+end;
+
 // Two large triangles which the build splits into many pieces, every piece must report its source triangle
 procedure TestSplitTriangles;
 var Physics:TKraft;
@@ -535,6 +704,7 @@ begin
  CountFailed:=0;
  TestTwoMeshes;
  TestMeshFilterHook;
+ TestEmptyMeshes;
  TestSplitTriangles;
  TestRoundedMidpoint;
  WriteLn;
